@@ -18,11 +18,22 @@
  */
 
 #include "place_common.h"
+#include <algorithm>
 #include <cmath>
+#include <cstdlib>
 #include "log.h"
 #include "util.h"
 
 NEXTPNR_NAMESPACE_BEGIN
+
+int get_net_place_weight(const Context *ctx, const NetInfo *net)
+{
+    auto w = net->attrs.find(ctx->id("PLACE_WEIGHT"));
+    if (w == net->attrs.end())
+        return 1;
+    int64_t v = w->second.is_string ? std::atoll(w->second.as_string().c_str()) : w->second.as_int64();
+    return std::max<int64_t>(1, std::min<int64_t>(1000, v));
+}
 
 // Get the total estimated wirelength for a net
 wirelen_t get_net_metric(const Context *ctx, const NetInfo *net, MetricType type, float &tns)
@@ -74,7 +85,7 @@ wirelen_t get_net_metric(const Context *ctx, const NetInfo *net, MetricType type
     }
 
     tns += ctx->getDelayNS(negative_slack);
-    return wirelength;
+    return wirelength * get_net_place_weight(ctx, net);
 }
 
 // Get the total wirelength for a cell
