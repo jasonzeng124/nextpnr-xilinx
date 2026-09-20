@@ -1569,6 +1569,8 @@ struct Arch : BaseCtx
 
     bool xc7_cell_timing_lookup(int tt_id, int inst_id, IdString variant, IdString from_port, IdString to_port,
                                 DelayInfo &delay) const;
+    bool xc7_cell_check_lookup(int tt_id, int inst_id, IdString variant, TimingCheckType type, IdString sig_port,
+                               IdString clock_port, DelayInfo &value) const;
 
     // Whether or not a given cell can be placed at a given Bel
     // This is not intended for Bel type checks, but finer-grained constraints
