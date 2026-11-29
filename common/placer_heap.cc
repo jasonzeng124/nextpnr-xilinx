@@ -154,6 +154,18 @@ class HeAPPlacer
         wirelen_t hpwl = total_hpwl();
         log_info("Creating initial analytic placement for %d cells, random placement wirelen = %d.\n",
                  int(place_cells.size()), int(hpwl));
+        {
+            int n_weighted = 0, w_max = 1;
+            for (auto &net : ctx->nets) {
+                int w = net_weight(net.second.get());
+                if (w > 1)
+                    ++n_weighted;
+                w_max = std::max(w_max, w);
+            }
+            if (n_weighted)
+                log_info("    %d net(s) carry PLACE_WEIGHT (max %d): their wirelength counts that many times over\n",
+                         n_weighted, w_max);
+        }
         for (int i = 0; i < 4; i++) {
             setup_solve_cells();
             auto solve_startt = std::chrono::high_resolution_clock::now();
@@ -376,6 +388,16 @@ class HeAPPlacer
     double solve_time = 0, cl_time = 0, sl_time = 0;
 
     NetCriticalityMap net_crit;
+
+    // PLACE_WEIGHT per net, looked up once: this runs per arc per solver pass
+    std::unordered_map<const NetInfo *, int> net_weights;
+    int net_weight(const NetInfo *ni)
+    {
+        auto f = net_weights.find(ni);
+        if (f == net_weights.end())
+            f = net_weights.emplace(ni, get_net_place_weight(ctx, ni)).first;
+        return f->second;
+    }
 
     // Place cells with the BEL attribute set to constrain them
     void place_constraints()
@@ -782,6 +804,7 @@ class HeAPPlacer
                     double weight = 1.0 / (ni->users.size() *
                                            std::max<double>(1, (yaxis ? cfg.hpwl_scale_y : cfg.hpwl_scale_x) *
                                                                        std::abs(o_pos - this_pos)));
+                    weight *= net_weight(ni);
 
                     if (user_idx != -1 && net_crit.count(ni->name)) {
                         auto &nc = net_crit.at(ni->name);
@@ -871,7 +894,7 @@ class HeAPPlacer
                 ymin = std::min(ymin, usrloc.y);
                 ymax = std::max(ymax, usrloc.y);
             }
-            hpwl += cfg.hpwl_scale_x * (xmax - xmin) + cfg.hpwl_scale_y * (ymax - ymin);
+            hpwl += net_weight(ni) * (cfg.hpwl_scale_x * (xmax - xmin) + cfg.hpwl_scale_y * (ymax - ymin));
         }
         return hpwl;
     }

@@ -68,9 +68,11 @@ class SAPlacer
         int x0 = 0, x1 = 0, y0 = 0, y1 = 0;
         // Number of cells at each extremity
         int nx0 = 0, nx1 = 0, ny0 = 0, ny1 = 0;
+        // The net's PLACE_WEIGHT
+        int weight = 1;
         wirelen_t hpwl(const Placer1Cfg &cfg) const
         {
-            return wirelen_t(cfg.hpwl_scale_x * (x1 - x0) + cfg.hpwl_scale_y * (y1 - y0));
+            return wirelen_t(weight * (cfg.hpwl_scale_x * (x1 - x0) + cfg.hpwl_scale_y * (y1 - y0)));
         }
     };
 
@@ -924,6 +926,7 @@ class SAPlacer
         bb.nx1 = 1;
         bb.ny0 = 1;
         bb.ny1 = 1;
+        bb.weight = get_net_place_weight(ctx, net);
         for (auto user : net->users) {
             if (user.cell->bel == BelId())
                 continue;
