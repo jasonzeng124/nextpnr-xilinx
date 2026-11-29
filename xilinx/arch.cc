@@ -27,6 +27,7 @@
 #include <queue>
 #include "log.h"
 #include "nextpnr.h"
+#include "async_timing.h"
 #include "placer1.h"
 #include "placer_heap.h"
 #include "router1.h"
@@ -821,6 +822,24 @@ delay_t Arch::getWireRipupDelayPenalty(WireId wire) const
 
 delay_t Arch::predictDelay(const NetInfo *net_info, const PortRef &sink) const
 {
+    // asyncfpga3 npnr: with an event-graph template (NEXTPNR_ASYNC_GRAPH) the placers' delay estimate is the judge's
+    // (prjxray Elmore at the flow column, fitted on the distance between slices and the fanout; async_timing.cc), so
+    // the SA refiner's timing cost and the cycle-time criticality price a move alike.  NEXTPNR_ASYNC_PREDICT=0 keeps
+    // the native estimate.
+    static const bool async_predict = []() {
+        const char *p = getenv("NEXTPNR_ASYNC_PREDICT");
+        return p != nullptr ? atoi(p) != 0 : async_timing_requested();
+    }();
+    if (async_predict) {
+        double e = async_wire_estimate(getCtx(), net_info, sink);
+        if (e >= 0)
+            return delay_t(e);
+    }
+    return predictDelayNative(net_info, sink);
+}
+
+delay_t Arch::predictDelayNative(const NetInfo *net_info, const PortRef &sink) const
+{
     if (net_info->driver.cell == nullptr || net_info->driver.cell->bel == BelId() || sink.cell->bel == BelId())
         return 0;
     int src_x = net_info->driver.cell->bel.tile % chip_info->width,
@@ -857,6 +876,12 @@ bool Arch::place()
     if (placer == "heap") {
         PlacerHeapCfg cfg(getCtx());
         cfg.criticalityExponent = 7;
+        // asyncfpga3 npnr: NEXTPNR_HEAP_CRIT_EXP / NEXTPNR_HEAP_TIMING_WEIGHT (defaults 7 / 10): a B2B arc's weight is
+        // multiplied by 1 + weight * crit^exp
+        if (const char *e = getenv("NEXTPNR_HEAP_CRIT_EXP"))
+            cfg.criticalityExponent = atoi(e);
+        if (const char *e = getenv("NEXTPNR_HEAP_TIMING_WEIGHT"))
+            cfg.timingWeight = atoi(e);
         cfg.ioBufTypes.insert(id("IOB_IBUFCTRL"));
         cfg.ioBufTypes.insert(id("IOB_OUTBUF"));
         cfg.ioBufTypes.insert(id_PSEUDO_GND);
@@ -897,6 +922,7 @@ bool Arch::place()
         cfg.cellGroups.back().insert(id_CARRY8);
         if (!placer_heap(getCtx(), cfg))
             return false;
+        async_period(getCtx(), "after placement");
     } else if (placer == "sa") {
         if (!placer1(getCtx(), Placer1Cfg(getCtx())))
             return false;
@@ -2551,6 +2577,7 @@ bool Arch::route()
     if (router == "router2")
         timing_analysis(getCtx(), true /* slack_histogram */, true /* print_fmax */, true /* print_path */,
                         false /* warn_on_failure */);
+    async_period(getCtx(), "after routing");
     getCtx()->settings[getCtx()->id("route")] = 1;
     archInfoToAttributes();
     return result;

@@ -19,6 +19,7 @@
  */
 
 #include "timing.h"
+#include "async_timing.h"
 #include <algorithm>
 #include <cstdio>
 #include <boost/range/adaptor/reversed.hpp>
@@ -1141,6 +1142,9 @@ void get_criticalities(Context *ctx, NetCriticalityMap *net_crit)
     net_crit->clear();
     Timing timing(ctx, true, true, &crit_paths, nullptr, net_crit);
     timing.walk_paths();
+    // asyncfpga3 npnr: NEXTPNR_ASYNC_GRAPH set -- every kernel connection takes the criticality of the worst handshake
+    // cycle through it, from the circuit's timed event graph at the current placement / route (async_timing.cc)
+    async_criticalities(ctx, net_crit);
 }
 
 NEXTPNR_NAMESPACE_END

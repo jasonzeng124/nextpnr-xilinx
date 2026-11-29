@@ -1,0 +1,37 @@
+/*
+ *  asyncfpga3 npnr: cycle-time timing for bundled-data asynchronous circuits.
+ *
+ *  Our circuits are rings of handshakes with no clock; nextpnr runs with --ignore-loops, which cuts every ring, so its
+ *  timing analysis (and every criticality the placers and the router read) says nothing about the cycle that sets
+ *  the period.  NEXTPNR_ASYNC_GRAPH=FILE gives nextpnr the circuit's timed event graph (npnr/tools/mk_template.py,
+ *  from research/tools/eventgraph/eventgraph.py on a route of the same netlist): which net's event enables which,
+ *  through which cell, with how many tokens.  Every call to get_criticalities() then puts the current placement's (or
+ *  route's) wire delay on each arc, computes the period -- the graph's maximum cycle ratio -- and gives each
+ *  connection the criticality of the worst cycle through it.  Unset: nothing here runs.
+ */
+
+#ifndef ASYNC_TIMING_H
+#define ASYNC_TIMING_H
+
+#include "nextpnr.h"
+#include "timing.h"
+
+NEXTPNR_NAMESPACE_BEGIN
+
+// True when NEXTPNR_ASYNC_GRAPH names a template (it is loaded on first use).
+bool async_timing_requested();
+
+// Replace the criticality of every kernel connection with the cycle-time criticality (see above).  Returns false when
+// no template is set.
+bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit);
+
+// The period (ps, in the judge's units) at the current placement / route; -1 when no template is set.
+double async_period(Context *ctx, const char *stage);
+
+// A placement-time estimate of a connection's wire delay in the judge's units (prjxray Elmore at the flow column's
+// band 0.288), fitted on a routed v14 kernel (npnr/tools/fit_wire.py); -1 when either end is unplaced.
+double async_wire_estimate(const Context *ctx, const NetInfo *net, const PortRef &sink, double band = 0.288);
+
+NEXTPNR_NAMESPACE_END
+
+#endif

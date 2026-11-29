@@ -27,6 +27,7 @@
  */
 
 #include "router2.h"
+#include "async_timing.h"
 #include <algorithm>
 #include <chrono>
 #include <deque>
@@ -375,14 +376,30 @@ struct Router2
         ad.routed = false;
     }
 
+    // asyncfpga3 npnr: a critical arc routes for its own delay (upstream router2's crit_weight form): congestion,
+    // history and the discount for reusing its net's own wires all scale by 1 - crit^2 (at least 0.05, so two
+    // critical arcs that want one wire still settle).  On only with NEXTPNR_ROUTER_CRITW=1, or by default with an
+    // event-graph template (NEXTPNR_ASYNC_GRAPH); off, every cost is exactly as before.
+    bool critw_on = false;
+    float crit_weight(const PerNetData &nd, size_t user) const
+    {
+        if (!critw_on)
+            return 1.0f;
+        float c = nd.arcs.at(user).arc_crit;
+        return std::max(0.05f, 1.0f - c * c);
+    }
+
     float score_wire_for_arc(NetInfo *net, size_t user, WireId wire, PipId pip)
     {
         auto &wd = wire_data(wire);
         auto &nd = nets.at(net->udata);
+        float cw = crit_weight(nd, user);
         float base_cost = ctx->getDelayNS(ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(wire).maxDelay() +
                                           ctx->getDelayEpsilon());
         float present_cost = present_wire_cost(wd, net->udata);
         float hist_cost = wd.hist_cong_cost;
+        if (cw != 1.0f)
+            hist_cost = 1.0f + cw * (hist_cost - 1.0f);
         float bias_cost = 0;
         int source_uses = 0;
         if (wd.bound_nets.count(net->udata))
@@ -396,12 +413,14 @@ struct Router2
                 present_cost *= 1.5;
             }
         }
+        if (cw != 1.0f)
+            present_cost = 1.0f + cw * (present_cost - 1.0f);
         if (pip != PipId()) {
             Loc pl = ctx->getPipLocation(pip);
             bias_cost = cfg.bias_cost_factor * (base_cost / int(net->users.size())) *
                         ((std::abs(pl.x - nd.cx) + std::abs(pl.y - nd.cy)) / float(nd.hpwl));
         }
-        return base_cost * hist_cost * present_cost / (1 + source_uses) + bias_cost;
+        return base_cost * hist_cost * present_cost / (1 + source_uses * cw) + bias_cost;
     }
 
     float get_togo_cost(NetInfo *net, size_t user, int wire, WireId sink)
@@ -411,7 +430,8 @@ struct Router2
         if (wd.bound_nets.count(net->udata))
             source_uses = wd.bound_nets.at(net->udata).first;
         // FIXME: timing/wirelength balance?
-        return (ctx->getDelayNS(ctx->estimateDelay(wd.w, sink)) / (1 + source_uses)) + cfg.ipin_cost_adder;
+        float cw = crit_weight(nets.at(net->udata), user);
+        return (ctx->getDelayNS(ctx->estimateDelay(wd.w, sink)) / (1 + source_uses * cw)) + cfg.ipin_cost_adder;
     }
 
     bool check_arc_routing(NetInfo *net, size_t usr)
@@ -1468,6 +1488,12 @@ struct Router2
         }
 
         timing_driven = ctx->setting<bool>("timing_driven");
+        {
+            const char *e = getenv("NEXTPNR_ROUTER_CRITW");
+            critw_on = timing_driven && (e != nullptr ? atoi(e) != 0 : async_timing_requested());
+            if (critw_on)
+                log_info("router2: critical arcs route for delay (crit_weight = max(0.05, 1 - crit^2))\n");
+        }
         log_info("Running main router loop...\n");
         do {
             ctx->sorted_shuffle(route_queue);
