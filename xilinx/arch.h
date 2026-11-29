@@ -1666,6 +1666,7 @@ struct Arch : BaseCtx
     void fixupRouting();
 
     void routeVcc();
+    void repairConstSinks();
     void routeClock();
     void applyFixedRoutes(const std::string &filename);
     void writeFixedRoutes(const std::string &filename) const;
