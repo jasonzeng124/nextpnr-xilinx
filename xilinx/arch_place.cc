@@ -1273,6 +1273,16 @@ void Arch::fixupPlacement()
                     out.push_back(tb);
                     for (auto child : vc->constr_children) {
                         Loc cloc = ploc;
+                        // A cluster may span tiles (an RLOC_GROUP column):
+                        // honour the child's x/y offsets exactly as the placer
+                        // does, or two members land on one bel and bindBel
+                        // asserts.
+                        if (child->constr_x != child->UNCONSTR)
+                            cloc.x += child->constr_x;
+                        if (child->constr_y != child->UNCONSTR)
+                            cloc.y += child->constr_y;
+                        if (cloc.x < 0 || cloc.y < 0)
+                            return false;
                         if (child->constr_z != child->UNCONSTR)
                             cloc.z = child->constr_abs_z ? child->constr_z : (ploc.z + child->constr_z);
                         work.emplace_back(child, cloc);
@@ -1327,8 +1337,15 @@ void Arch::fixupPlacement()
                             bindBel(obels[i], members[i], STRENGTH_WEAK);
                     }
                 log_warning("post-place repair: no valid placement for '%s'\n", root->name.c_str(this));
-            } else
+            } else {
                 ++fixed;
+                if (getCtx()->verbose) {
+                    Loc nloc = getBelLocation(root->bel);
+                    log_info("post-place repair: '%s' (%s, %d member(s)) moved (%d,%d,z%d) -> (%d,%d,z%d)\n",
+                             root->name.c_str(this), root->type.c_str(this), int(members.size()), oloc.x, oloc.y,
+                             oloc.z, nloc.x, nloc.y, nloc.z);
+                }
+            }
         }
         if (fixed)
             log_info("post-place repair: relocated %d stranded cluster(s)/cell(s) to valid bels\n", fixed);

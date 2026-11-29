@@ -123,6 +123,11 @@ struct XilinxPacker
     void pack_ffs();
     void pack_lutffs();
 
+    // Relative placement: cells sharing an RLOC_GROUP attribute value are
+    // constrained into consecutive logic slots of one tile.  See the long
+    // comment on the definition in pack.cc.
+    void pack_rloc_groups();
+
     bool is_constrained(const CellInfo *cell);
     void pack_muxfs();
     void finalise_muxfs();
