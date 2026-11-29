@@ -922,6 +922,7 @@ bool Arch::place()
         cfg.cellGroups.back().insert(id_CARRY8);
         if (!placer_heap(getCtx(), cfg))
             return false;
+        async_refine(getCtx());
         async_period(getCtx(), "after placement");
     } else if (placer == "sa") {
         if (!placer1(getCtx(), Placer1Cfg(getCtx())))

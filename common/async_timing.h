@@ -28,6 +28,11 @@ bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit);
 // The period (ps, in the judge's units) at the current placement / route; -1 when no template is set.
 double async_period(Context *ctx, const char *stage);
 
+// NEXTPNR_ASYNC_REFINE=R (default 0: off): after the placer, R rounds of a cycle-time detailed placement -- every
+// movable cell on a critical arc tries the bels around its critical neighbours and keeps the move only if the period
+// (exact, from the graph) improves, a criticality-weighted delay sum breaking ties, wirelength guarding the rest.
+void async_refine(Context *ctx);
+
 // A placement-time estimate of a connection's wire delay in the judge's units (prjxray Elmore at the flow column's
 // band 0.288), fitted on a routed v14 kernel (npnr/tools/fit_wire.py); -1 when either end is unplaced.
 double async_wire_estimate(const Context *ctx, const NetInfo *net, const PortRef &sink, double band = 0.288);

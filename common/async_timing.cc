@@ -24,7 +24,7 @@
  *  Environment: NEXTPNR_ASYNC_GRAPH (the template; unset = off), NEXTPNR_ASYNC_SCALE (criticality window, default 0.15
  *  of P), NEXTPNR_ASYNC_KEEP_STA=1 (keep the analyser's criticality on kernel nets the graph does not name; default 0:
  *  every net driven inside the kernel, bridge_i.udut.*, gets the graph's criticality or 0), NEXTPNR_ASYNC_DATA=k
- *  (default 0: off): every kernel connection into a unit with a matched delay gets k x the criticality of that delay's
+ *  (default 0: off): every kernel connection into or out of a unit with a matched delay gets k x the criticality of that delay's
  *  arcs -- the data path a line matches sets its length in the flow.
  */
 
@@ -179,11 +179,12 @@ bool load(Context *ctx)
     return S.ok;
 }
 
-// the judge's delay from one of nextpnr's (a routed delay or predictDelay), at a band
+// the judge's delay from one of nextpnr's (a routed delay or predictDelay), fitted on the event graph's own arcs of
+// v14 binary_search s1 (541 control connections; 0.642 d + 126 into delay elements, 0.650 d + 130 elsewhere, r 0.87):
+// a fit over every routed connection (0.94 d - 69) is ruled by long harness nets and reads the cycle 16 % short
 double from_npnr(double d, double band)
 {
-    double fmin = 0.9203 * d - 247.6, smax = 0.9905 * d + 374.1;
-    return std::max(30.0, fmin + band * (smax - fmin));
+    return std::max(150.0, (0.642 + 0.1 * (band - 0.21)) * d + 126 + 51 * (band - 0.21));
 }
 
 bool slice_xy(const Context *ctx, BelId bel, int &x, int &y)
@@ -218,10 +219,11 @@ double net_wire(const Context *ctx, const NetInfo *ni, size_t user, double band,
 // maximum cycle ratio by cycle improvement: Bellman-Ford longest paths at the current ratio; a positive cycle has a
 // larger ratio, so take it and repeat.  Leaves the potentials (longest paths at the final ratio) in d.
 double max_cycle_ratio(int n, const std::vector<AArc> &A, const std::vector<double> &w, std::vector<double> &d,
-                       std::vector<int> &cyc)
+                       std::vector<int> &cyc, double lam_start = 0)
 {
     std::vector<int> pred;
-    double lam = 0;
+    double lam = lam_start;
+    std::vector<int> keep = cyc;
     cyc.clear();
     for (int round = 0; round < 200; round++) {
         d.assign(n, 0.0);
@@ -240,8 +242,11 @@ double max_cycle_ratio(int n, const std::vector<AArc> &A, const std::vector<doub
             if (last == -1)
                 break;
         }
-        if (last == -1)
+        if (last == -1) {
+            if (cyc.empty())
+                cyc = keep;
             return lam;
+        }
         int x = last;
         for (int i = 0; i < n && x != -1; i++)
             x = pred[x] == -1 ? -1 : A[pred[x]].u;
@@ -352,14 +357,16 @@ double async_wire_estimate(const Context *ctx, const NetInfo *ni, const PortRef 
         return -1;
     int x0, y0, x1, y1;
     if (slice_xy(ctx, dc->bel, x0, y0) && slice_xy(ctx, sc->bel, x1, y1)) {
+        // fitted on the event graph's own arcs of v14 binary_search s1 (541 control connections, r 0.848, rms 105 ps):
+        // ~350 ps in one CLB at the flow column, ~49 ps per row for the first three and 16 after, ~71 per CLB column
+        // for the first two and 46 after; a fit over every connection is ruled by harness nets and reads short hops
+        // long
         double dx = std::abs(x0 / 2 - x1 / 2), dy = std::abs(y0 - y1);
         double same = (x0 == x1 && y0 == y1) ? 1 : 0;
         double lf = std::log2(std::max<size_t>(1, ni->users.size()));
-        double fmin = 204.7 + 93.2 * dx + 29.1 * dy - 14.8 * std::min(dy, 3.0) - 87.6 * std::min(dx, 2.0) -
-                      54.8 * same + 48.7 * lf - 2.12 * dx * dy;
-        double smax = 663.4 + 194.7 * dx + 60.8 * dy - 18.9 * std::min(dy, 3.0) - 184.6 * std::min(dx, 2.0) -
-                      106.2 * same + 76.6 * lf - 4.37 * dx * dy;
-        return std::max(60.0, fmin + band * (smax - fmin));
+        double e = 172.7 + 45.6 * dx + 16.1 * dy + 33.0 * std::min(dy, 3.0) + 25.7 * std::min(dx, 2.0) - 47.7 * same +
+                   20.3 * lf + 616.7 * band;
+        return std::max(150.0, e);
     }
     return from_npnr(ctx->predictDelayNative(ni, usr), band);
 }
@@ -438,17 +445,25 @@ bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit)
             auto &nc = (*net_crit)[n.first];
             if (nc.criticality.size() != ni->users.size())
                 nc.criticality.resize(ni->users.size(), 0.0f);
+            // the unit a non-delay kernel cell belongs to, and that unit's delay criticality (0 if none)
+            auto unit_of = [&](const CellInfo *c) -> float {
+                if (c == nullptr)
+                    return 0;
+                const std::string &cn = c->name.str(ctx);
+                if (cn.compare(0, 14, "bridge_i.udut.") != 0 || cn.find(".chain.g[") != std::string::npos)
+                    return 0;
+                auto it = unit_crit.find(cn.substr(0, cn.find('.', 14)));
+                return it == unit_crit.end() ? 0 : it->second;
+            };
+            float dc = unit_of(ni->driver.cell);
             for (size_t i = 0; i < ni->users.size(); i++) {
                 const CellInfo *sc = ni->users.at(i).cell;
                 if (sc == nullptr)
                     continue;
-                const std::string &cn = sc->name.str(ctx);
-                if (cn.compare(0, 14, "bridge_i.udut.") != 0 || cn.find(".chain.g[") != std::string::npos)
+                float uc = std::max(dc, unit_of(sc));
+                if (uc <= 0)
                     continue;
-                auto it = unit_crit.find(cn.substr(0, cn.find('.', 14)));
-                if (it == unit_crit.end())
-                    continue;
-                float c = float(S.data_k) * it->second;
+                float c = float(S.data_k) * uc;
                 if (c > nc.criticality.at(i)) {
                     nc.criticality.at(i) = c;
                     dset++;
@@ -465,6 +480,272 @@ bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit)
                  S.data_k > 0 ? stringf(", %d data connections", dset).c_str() : "");
     }
     return true;
+}
+
+
+// ---------------------------------------------------------------------------------------------------------------------
+// async_refine: a cycle-time detailed placement (NEXTPNR_ASYNC_REFINE=rounds).
+namespace {
+
+struct RefineCtx
+{
+    Context *ctx;
+    std::vector<std::vector<int>> cell_arcs_v; // per candidate index
+    std::unordered_map<IdString, std::vector<int>> arcs_of; // cell name -> arcs it is an end of
+    std::vector<double> c2;                                 // per arc: crit^2 at the round's start
+    double c2sum = 0;
+    double mu = 1.0, nu = 2.0;
+};
+
+bool movable(const CellInfo *c)
+{
+    return c != nullptr && c->bel != BelId() && c->belStrength < STRENGTH_STRONG && c->constr_parent == nullptr &&
+           c->constr_children.empty();
+}
+
+double arc_weight(Context *ctx, const AArc &a)
+{
+    if (a.ni == nullptr)
+        return a.cell + a.wire0;
+    double mx = -1;
+    for (size_t u : a.users)
+        mx = std::max(mx, net_wire(ctx, a.ni, u, a.band, a.wire0));
+    return a.cell + mx;
+}
+
+int net_hpwl(Context *ctx, const NetInfo *ni)
+{
+    if (ni == nullptr || ni->driver.cell == nullptr || ni->driver.cell->bel == BelId() || ni->users.size() > 64)
+        return 0;
+    Loc l = ctx->getBelLocation(ni->driver.cell->bel);
+    int x0 = l.x, x1 = l.x, y0 = l.y, y1 = l.y;
+    for (auto &u : ni->users) {
+        if (u.cell == nullptr || u.cell->bel == BelId())
+            continue;
+        Loc k = ctx->getBelLocation(u.cell->bel);
+        x0 = std::min(x0, k.x), x1 = std::max(x1, k.x), y0 = std::min(y0, k.y), y1 = std::max(y1, k.y);
+    }
+    return (x1 - x0) + (y1 - y0);
+}
+
+int cells_hpwl(Context *ctx, CellInfo *a, CellInfo *b)
+{
+    std::unordered_map<IdString, NetInfo *> nets;
+    for (CellInfo *c : {a, b}) {
+        if (c == nullptr)
+            continue;
+        for (auto &p : c->ports)
+            if (p.second.net != nullptr)
+                nets[p.second.net->name] = p.second.net;
+    }
+    int h = 0;
+    for (auto &n : nets)
+        h += net_hpwl(ctx, n.second);
+    return h;
+}
+
+} // namespace
+
+void async_refine(Context *ctx)
+{
+    int rounds = int(env_d("NEXTPNR_ASYNC_REFINE", 0));
+    if (rounds <= 0 || !load(ctx))
+        return;
+    int radius = int(env_d("NEXTPNR_ASYNC_REFINE_RADIUS", 3));
+    int max_cells = int(env_d("NEXTPNR_ASYNC_REFINE_CELLS", 300));
+    double nu = env_d("NEXTPNR_ASYNC_REFINE_WL", 2.0);
+    // slice bels by type and (CLB column, row)
+    std::unordered_map<IdString, std::unordered_map<int64_t, std::vector<BelId>>> grid;
+    for (auto bel : ctx->getBels()) {
+        int x, y;
+        if (slice_xy(ctx, bel, x, y))
+            grid[ctx->getBelType(bel)][(int64_t(x / 2) << 20) | y].push_back(bel);
+    }
+    evaluate(ctx);
+    double lam_first = S.lam;
+    log_info("async-refine: start: period %.0f ps; %d rounds, radius %d, up to %d cells per round\n", S.lam, rounds,
+             radius, max_cells);
+    int total_moves = 0;
+    for (int round = 0; round < rounds; round++) {
+        evaluate(ctx);
+        double lam0 = S.lam;
+        std::vector<int> cyc0 = S.cyc;
+        size_t m = S.arcs.size();
+        std::vector<double> c2(m), w = S.w;
+        double c2sum = 0;
+        for (size_t e = 0; e < m; e++) {
+            c2[e] = S.crit[e] * S.crit[e];
+            c2sum += c2[e];
+        }
+        if (c2sum <= 0)
+            break;
+        // arcs per cell (as the sink, or as the driver of the arc's net)
+        std::unordered_map<CellInfo *, std::vector<int>> cell_arcs;
+        for (size_t e = 0; e < m; e++) {
+            auto &a = S.arcs[e];
+            if (a.ni == nullptr)
+                continue;
+            if (a.ni->driver.cell != nullptr)
+                cell_arcs[a.ni->driver.cell].push_back(int(e));
+            for (size_t u : a.users)
+                cell_arcs[a.ni->users.at(u).cell].push_back(int(e));
+        }
+        // candidates: movable cells by their arcs' criticality-weighted delay
+        std::vector<std::pair<double, CellInfo *>> cand;
+        for (auto &ca : cell_arcs) {
+            if (!movable(ca.first))
+                continue;
+            double sc = 0;
+            for (int e : ca.second)
+                sc += c2[e] * w[e];
+            if (sc > 0)
+                cand.emplace_back(-sc, ca.first);
+        }
+        std::sort(cand.begin(), cand.end(),
+                  [](const std::pair<double, CellInfo *> &a, const std::pair<double, CellInfo *> &b) {
+                      return a.first < b.first || (a.first == b.first && a.second->name < b.second->name);
+                  });
+        if (int(cand.size()) > max_cells)
+            cand.resize(max_cells);
+        double soft = 0;
+        for (size_t e = 0; e < m; e++)
+            soft += c2[e] * w[e];
+        auto objective = [&](double lam, double soft_sum) { return lam + soft_sum / c2sum; };
+        double cur_lam = lam0, cur_soft = soft;
+        std::vector<int> cur_cyc = cyc0;
+        std::vector<double> d;
+        int moves = 0, tried = 0;
+        for (auto &cc : cand) {
+            CellInfo *cell = cc.second;
+            if (!movable(cell))
+                continue;
+            auto &arcs = cell_arcs[cell];
+            // the criticality-weighted position of the other ends
+            double sx = 0, sy = 0, sw = 0;
+            int x, y;
+            for (int e : arcs) {
+                auto &a = S.arcs[e];
+                if (c2[e] <= 0)
+                    continue;
+                CellInfo *other = nullptr;
+                if (a.ni->driver.cell == cell) {
+                    auto it = ctx->cells.find(a.sink);
+                    if (it != ctx->cells.end())
+                        other = it->second.get();
+                } else
+                    other = a.ni->driver.cell;
+                if (other == nullptr || other == cell || other->bel == BelId() || !slice_xy(ctx, other->bel, x, y))
+                    continue;
+                sx += c2[e] * (x / 2);
+                sy += c2[e] * y;
+                sw += c2[e];
+            }
+            if (sw <= 0)
+                continue;
+            int tx = int(std::lround(sx / sw)), ty = int(std::lround(sy / sw));
+            BelId old_bel = cell->bel;
+            IdString bt = ctx->getBelType(old_bel);
+            auto gt = grid.find(bt);
+            if (gt == grid.end())
+                continue;
+            // the arcs whose weight a move of this cell (and of the cell it swaps with) can change
+            double best_obj = objective(cur_lam, cur_soft);
+            BelId best_bel;
+            for (int ddx = -radius; ddx <= radius; ddx++)
+                for (int ddy = -radius; ddy <= radius; ddy++) {
+                    auto it = gt->second.find((int64_t(tx + ddx) << 20) | (ty + ddy));
+                    if (it == gt->second.end())
+                        continue;
+                    for (BelId nb : it->second) {
+                        if (nb == old_bel)
+                            continue;
+                        CellInfo *other = ctx->getBoundBelCell(nb);
+                        if (other != nullptr && !movable(other))
+                            continue;
+                        int hp0 = cells_hpwl(ctx, cell, other);
+                        ctx->unbindBel(old_bel);
+                        if (other != nullptr)
+                            ctx->unbindBel(nb);
+                        ctx->bindBel(nb, cell, STRENGTH_WEAK);
+                        if (other != nullptr)
+                            ctx->bindBel(old_bel, other, STRENGTH_WEAK);
+                        bool ok = ctx->isBelLocationValid(nb) && (other == nullptr || ctx->isBelLocationValid(old_bel));
+                        double obj = 0;
+                        if (ok) {
+                            tried++;
+                            std::vector<int> touched = arcs;
+                            if (other != nullptr) {
+                                auto oa = cell_arcs.find(other);
+                                if (oa != cell_arcs.end())
+                                    touched.insert(touched.end(), oa->second.begin(), oa->second.end());
+                            }
+                            std::vector<double> w2 = w;
+                            double soft2 = cur_soft;
+                            for (int e : touched) {
+                                double nw = arc_weight(ctx, S.arcs[e]);
+                                soft2 += c2[e] * (nw - w2[e]);
+                                w2[e] = nw;
+                            }
+                            std::vector<int> cyc2 = cur_cyc;
+                            double lr = 0, lo = 0;
+                            for (int e : cyc2) {
+                                lr += w2[e];
+                                lo += S.arcs[e].o;
+                            }
+                            double lam2 =
+                                    max_cycle_ratio(S.n, S.arcs, w2, d, cyc2, lo > 0 ? lr / lo - 1e-6 : 0);
+                            int hp1 = cells_hpwl(ctx, cell, other);
+                            obj = objective(lam2, soft2) + nu * (hp1 - hp0);
+                            if (obj < best_obj - 1e-6) {
+                                best_obj = obj;
+                                best_bel = nb;
+                            }
+                        }
+                        // undo
+                        ctx->unbindBel(nb);
+                        if (other != nullptr)
+                            ctx->unbindBel(old_bel);
+                        ctx->bindBel(old_bel, cell, STRENGTH_WEAK);
+                        if (other != nullptr)
+                            ctx->bindBel(nb, other, STRENGTH_WEAK);
+                    }
+                }
+            if (best_bel != BelId()) {
+                CellInfo *other = ctx->getBoundBelCell(best_bel);
+                ctx->unbindBel(old_bel);
+                if (other != nullptr)
+                    ctx->unbindBel(best_bel);
+                ctx->bindBel(best_bel, cell, STRENGTH_WEAK);
+                if (other != nullptr)
+                    ctx->bindBel(old_bel, other, STRENGTH_WEAK);
+                std::vector<int> touched = arcs;
+                if (other != nullptr) {
+                    auto oa = cell_arcs.find(other);
+                    if (oa != cell_arcs.end())
+                        touched.insert(touched.end(), oa->second.begin(), oa->second.end());
+                }
+                for (int e : touched) {
+                    double nw = arc_weight(ctx, S.arcs[e]);
+                    cur_soft += c2[e] * (nw - w[e]);
+                    w[e] = nw;
+                }
+                double lr = 0, lo = 0;
+                for (int e : cur_cyc) {
+                    lr += w[e];
+                    lo += S.arcs[e].o;
+                }
+                cur_lam = max_cycle_ratio(S.n, S.arcs, w, d, cur_cyc, lo > 0 ? lr / lo - 1e-6 : 0);
+                moves++;
+            }
+        }
+        total_moves += moves;
+        evaluate(ctx);
+        log_info("async-refine: round %d: %d moves of %d tried, period %.0f -> %.0f ps\n", round + 1, moves, tried, lam0,
+                 S.lam);
+        if (moves == 0)
+            break;
+    }
+    log_info("async-refine: done: %d moves, period %.0f -> %.0f ps\n", total_moves, lam_first, S.lam);
 }
 
 NEXTPNR_NAMESPACE_END
