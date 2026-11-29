@@ -158,9 +158,14 @@ class NextpnrTimingCheck:
 				sh.hold.minv, sh.hold.maxv),
 		]
 	@staticmethod
+	def from_sdf_single(c):
+		chktype = (NextpnrTmgChkType.TIMING_CHECK_SETUP if c.kind == "SETUP"
+				else NextpnrTmgChkType.TIMING_CHECK_HOLD)
+		return [NextpnrTimingCheck(chktype, c.pin, c.clock, c.value.minv, c.value.maxv)]
+	@staticmethod
 	def from_sdf_width(w):
-		NextpnrTimingCheck(NextpnrTmgChkType.TIMING_CHECK_WIDTH, sh.clock, sh.clock,
-				w.width.minv, w.width.maxv)
+		return [NextpnrTimingCheck(NextpnrTmgChkType.TIMING_CHECK_WIDTH, w.clock, w.clock,
+				w.width.minv, w.width.maxv)]
 
 class NextpnrCellTiming:
 	def __init__(self, variant_name):
@@ -179,9 +184,11 @@ class NextpnrCellTiming:
 			if isinstance(entry, parse_sdf.IOPath):
 				cell.delays.append(NextpnrPropDelay.from_sdf_iopath(entry))
 			elif isinstance(entry, parse_sdf.SetupHoldCheck):
-				cell.checks.append(NextpnrTimingCheck.from_sdf_setuphold(entry))
+				cell.checks.extend(NextpnrTimingCheck.from_sdf_setuphold(entry))
+			elif isinstance(entry, parse_sdf.SingleCheck):
+				cell.checks.extend(NextpnrTimingCheck.from_sdf_single(entry))
 			elif isinstance(entry, parse_sdf.WidthCheck):
-				cell.checks.append(NextpnrTimingCheck.from_sdf_width(entry))
+				cell.checks.extend(NextpnrTimingCheck.from_sdf_width(entry))
 			else:
 				assert False, "unknown SDF entry type"
 		for interconn in sorted(sdfc.interconnect.values(), key=lambda ic: (ic.to_net, ic.from_net)):

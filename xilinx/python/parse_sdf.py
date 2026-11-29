@@ -31,6 +31,15 @@ class SetupHoldCheck:
         self.hold = hold
 
 
+class SingleCheck:
+    # A lone (SETUP ...) or (HOLD ...) record, as prjxray emits them
+    def __init__(self, kind, pin, clock, value):
+        self.kind = kind
+        self.pin = pin
+        self.clock = clock
+        self.value = value
+
+
 class WidthCheck:
     def __init__(self, clock, width):
         self.clock = clock
@@ -97,6 +106,11 @@ def parse_delay(delay):
     return Delay(sp[0], sp[1], sp[2])
 
 
+def port_name(p):
+    # (posedge CLK) -> CLK
+    return p[-1] if isinstance(p, list) else p
+
+
 def parse_sdf_file(filename):
     sdata = parse_sexpr_file(filename)
     assert sdata[0] == "DELAYFILE"
@@ -127,8 +141,13 @@ def parse_sdf_file(filename):
                 for check in subentry[1:]:
                     if check[0] == "SETUPHOLD":
                         cell.entries.append(
-                            SetupHoldCheck(check[1], check[2], parse_delay(check[3][0]), parse_delay(check[4][0])))
+                            SetupHoldCheck(check[1], port_name(check[2]), parse_delay(check[3][0]),
+                                           parse_delay(check[4][0])))
+                    elif check[0] in ("SETUP", "HOLD"):
+                        cell.entries.append(
+                            SingleCheck(check[0], port_name(check[1]), port_name(check[2]),
+                                        parse_delay(check[3][0])))
                     elif check[0] == "WIDTH":
-                        cell.entries.append(WidthCheck(check[1], parse_delay(check[2][0])))
+                        cell.entries.append(WidthCheck(port_name(check[1]), parse_delay(check[2][0])))
         sdf.cells[(celltype, inst)] = cell
     return sdf
