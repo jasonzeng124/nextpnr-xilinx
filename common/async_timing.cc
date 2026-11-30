@@ -302,11 +302,22 @@ double max_cycle_ratio(int n, const std::vector<AArc> &A, const std::vector<doub
 void evaluate(Context *ctx)
 {
     size_t m = S.arcs.size();
+    // A mapped arc's user indices are found again on every evaluation: the netlist changes between calls
+    // (NEXTPNR_LUT_A6 disconnects and reconnects LUT inputs, which reorders those nets' users), and an index kept from
+    // load() then names another sink or none (farm arms PAT / PATD: lfsrfind and divmodu died in users.at()).
+    for (auto &a : S.arcs) {
+        if (a.ni == nullptr)
+            continue;
+        a.users.clear();
+        for (size_t i = 0; i < a.ni->users.size(); i++)
+            if (a.ni->users.at(i).cell != nullptr && a.ni->users.at(i).cell->name == a.sink)
+                a.users.push_back(i);
+    }
     S.w.assign(m, 0);
     for (size_t e = 0; e < m; e++) {
         auto &a = S.arcs[e];
         double wire = a.wire0;
-        if (a.ni != nullptr) {
+        if (a.ni != nullptr && !a.users.empty()) {
             double mx = -1;
             for (size_t u : a.users)
                 mx = std::max(mx, net_wire(ctx, a.ni, u, a.band, a.wire0));
@@ -1084,7 +1095,7 @@ bool movable(const CellInfo *c)
 
 double arc_weight(Context *ctx, const AArc &a)
 {
-    if (a.ni == nullptr)
+    if (a.ni == nullptr || a.users.empty())
         return a.cell + a.wire0;
     double mx = -1;
     for (size_t u : a.users)
