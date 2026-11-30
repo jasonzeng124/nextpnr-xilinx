@@ -347,6 +347,18 @@ class SAPlacer
                     temp = atof(e);
                     log_info("SA refinement annealed from temperature %g (NEXTPNR_REFINE_TEMP)\n", temp);
                 }
+        // asyncfpga3 npnr: NEXTPNR_REFINE_LAMBDA (default 0.5: the timing cost's share of a move's cost) and
+        // NEXTPNR_REFINE_CRIT_EXP (default 8: a connection's timing cost is crit^exp x delay) for the refinement
+        if (refine) {
+            if (const char *e = getenv("NEXTPNR_REFINE_LAMBDA"))
+                if (*e)
+                    lambda = float(atof(e));
+            if (const char *e = getenv("NEXTPNR_REFINE_CRIT_EXP"))
+                if (*e)
+                    crit_exp = float(atof(e));
+            if (getenv("NEXTPNR_REFINE_LAMBDA") || getenv("NEXTPNR_REFINE_CRIT_EXP"))
+                log_info("SA refinement: lambda %.2f, criticality exponent %.1f\n", lambda, crit_exp);
+        }
 
         // Main simulated annealing loop
         for (int iter = 1;; iter++) {

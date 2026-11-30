@@ -852,14 +852,47 @@ bool tf_criticalities(Context *ctx, NetCriticalityMap *net_crit)
                 nc.slack.assign(ni->users.size(), 0);
         }
     }
+    // NEXTPNR_ASYNC_CTRL=c: every handshake connection (a kernel net whose driver is not data: not in the data
+    // closure, not a latch, not a memory or DSP port) gets criticality c.  Without a template nothing says which
+    // handshake arcs are on the critical cycle; the falling edges and the acknowledges are on it in every iteration and
+    // no line is sized against them (test_stdint's DPATH route: 26 % of the cycle is falling edges), so a uniform weight
+    // on all of them is the template-free stand-in for the cycle's own criticality.
+    static const double ctrl_c = env_d("NEXTPNR_ASYNC_CTRL", 0);
+    int nctrl = 0;
+    if (ctrl_c > 0) {
+        const auto &dcl = data_closure(ctx);
+        const IdString gnd = ctx->id("$PACKER_GND_NET"), vcc = ctx->id("$PACKER_VCC_NET");
+        for (auto &n : ctx->nets) {
+            NetInfo *ni = n.second.get();
+            const CellInfo *d = ni->driver.cell;
+            if (d == nullptr || ni->name == gnd || ni->name == vcc || !is_kernel(d->name, ctx) || dcl.count(d->name))
+                continue;
+            const std::string &dn = d->name.str(ctx);
+            const std::string ty = d->type.str(ctx);
+            if (dn.find(".lat.") != std::string::npos || ty.find("RAMB") != std::string::npos ||
+                ty.find("DSP") != std::string::npos)
+                continue;
+            auto &nc = (*net_crit)[n.first];
+            if (nc.criticality.size() != ni->users.size())
+                nc.criticality.assign(ni->users.size(), 0.0f);
+            if (nc.slack.size() != ni->users.size())
+                nc.slack.assign(ni->users.size(), 0);
+            for (size_t i = 0; i < ni->users.size(); i++)
+                if (ni->users[i].cell != nullptr && is_kernel(ni->users[i].cell->name, ctx)) {
+                    nc.criticality[i] = std::max(nc.criticality[i], float(ctrl_c));
+                    nctrl++;
+                }
+        }
+    }
     std::unordered_map<std::string, float> unit_crit;
     for (auto &u : line_units(ctx))
         unit_crit[u] = float(S.dpath_all);
     int pset = data_path_crit(ctx, net_crit, unit_crit);
     if (calls <= 3 || (calls % 10) == 0)
         log_info("async-dpath: template-free: call %d: %d units with a delay line, data closure %d cells, %d "
-                 "data-path connections at %.2f x %.2f\n",
-                 calls, int(unit_crit.size()), int(data_closure(ctx).size()), pset, S.dpath_k, S.dpath_all);
+                 "data-path connections at %.2f x %.2f, %d handshake connections at %.2f\n",
+                 calls, int(unit_crit.size()), int(data_closure(ctx).size()), pset, S.dpath_k, S.dpath_all, nctrl,
+                 ctrl_c);
     return true;
 }
 
