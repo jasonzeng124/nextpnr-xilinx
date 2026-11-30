@@ -1216,6 +1216,44 @@ double async_period(Context *ctx, const char *stage)
     log_info("async-timing: %s: period %.0f ps (template %.0f), critical cycle %d arcs (wire %.0f, cells %.0f), "
              "%d arcs above criticality 0.5\n",
              stage, S.lam, S.P0, int(S.cyc.size()), wire, cell, ncrit);
+    // NEXTPNR_ASYNC_ARCDUMP=prefix (debug): every mapped arc to prefix.<stage>.tsv: arc, tokens, cell, the wire this
+    // evaluation used (routed when the sink is routed), the placement estimate at the same placement (direct pips
+    // included when NEXTPNR_DIRECT), its criticality, on the critical cycle or not, driver / sink cells, bels, ports
+    if (const char *pre = getenv("NEXTPNR_ASYNC_ARCDUMP")) {
+        std::string st(stage);
+        for (auto &ch : st)
+            if (!isalnum((unsigned char)ch))
+                ch = '_';
+        std::string fn = std::string(pre) + "." + st + ".tsv";
+        FILE *f = fopen(fn.c_str(), "w");
+        if (f != nullptr) {
+            std::vector<char> oncyc(S.arcs.size(), 0);
+            for (int e : S.cyc)
+                oncyc[e] = 1;
+            fprintf(f, "arc\tu\tv\ttok\tcell\twire\test\tcrit\tcyc\tdriver\tsink\tdrv_bel\tsink_bel\tport\n");
+            for (size_t e = 0; e < S.arcs.size(); e++) {
+                const auto &a = S.arcs[e];
+                if (a.ni == nullptr || a.users.empty())
+                    continue;
+                double est = -1;
+                std::string port;
+                for (size_t u : a.users) {
+                    const PortRef &usr = a.ni->users.at(u);
+                    est = std::max(est, async_wire_estimate(ctx, a.ni, usr, a.band));
+                    port += (port.empty() ? "" : ",") + std::string(usr.port.c_str(ctx));
+                }
+                const CellInfo *dc = a.ni->driver.cell;
+                const CellInfo *sc = a.ni->users.at(a.users.front()).cell;
+                fprintf(f, "%d\t%d\t%d\t%d\t%.0f\t%.0f\t%.0f\t%.3f\t%d\t%s\t%s\t%s\t%s\t%s\n", int(e), a.u, a.v, a.o,
+                        a.cell, S.w[e] - a.cell, est, S.crit[e], int(oncyc[e]), dc ? dc->name.c_str(ctx) : "-",
+                        sc ? sc->name.c_str(ctx) : "-",
+                        (dc && dc->bel != BelId()) ? ctx->getBelName(dc->bel).c_str(ctx) : "-",
+                        (sc && sc->bel != BelId()) ? ctx->getBelName(sc->bel).c_str(ctx) : "-", port.c_str());
+            }
+            fclose(f);
+            log_info("async-timing: %s: arcs written to %s\n", stage, fn.c_str());
+        }
+    }
     return S.lam;
 }
 
