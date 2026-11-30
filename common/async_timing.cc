@@ -391,6 +391,9 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
     }
     if (unit_of.empty())
         return 0;
+    // the constant nets are not data: their "wire" is a tie, and their far-away drivers would set every cone's D
+    const IdString gnd = ctx->id("$PACKER_GND_NET"), vcc = ctx->id("$PACKER_VCC_NET");
+    auto is_const = [&](const NetInfo *ni) { return ni->name == gnd || ni->name == vcc || ni->driver.cell == nullptr; };
     auto in_cone = [&](const CellInfo *c, int u) {
         auto it = unit_of.find(c);
         return it != unit_of.end() && it->second == u;
@@ -451,7 +454,7 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
                 continue;
             double a = 0;
             for (auto &ip : c->ports) {
-                if (ip.second.type != PORT_IN || ip.second.net == nullptr)
+                if (ip.second.type != PORT_IN || ip.second.net == nullptr || is_const(ip.second.net))
                     continue;
                 double cd = cell_d(c, ip.first, op.first);
                 if (cd < 0)
@@ -510,6 +513,8 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
     std::vector<double> D(uc.size(), 0);
     for (auto &np : ctx->nets) {
         NetInfo *ni = np.second.get();
+        if (is_const(ni))
+            continue;
         const CellInfo *dc = ni->driver.cell;
         int du = -1;
         if (dc != nullptr) {
@@ -529,6 +534,28 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
             double path = src_arr(ni, u) + wire(ni, i) + (su == u ? tail(sc, ni->users.at(i).port, u) : 0);
             conns.push_back(Conn{ni, i, u, path});
             D[u] = std::max(D[u], path);
+        }
+    }
+    static int dbg_calls = 0;
+    if (getenv("NEXTPNR_ASYNC_DPATH_LOG") != nullptr && (dbg_calls++ < 2)) {
+        std::vector<std::string> uname(uc.size());
+        for (auto &e : uidx)
+            uname[e.second] = e.first;
+        std::vector<int> ncell(uc.size(), 0);
+        for (auto &cu : unit_of)
+            ncell[cu.second]++;
+        for (size_t u = 0; u < uc.size(); u++) {
+            std::vector<const Conn *> top;
+            for (auto &c : conns)
+                if (c.u == int(u))
+                    top.push_back(&c);
+            std::sort(top.begin(), top.end(), [](const Conn *a, const Conn *b) { return a->path > b->path; });
+            log_info("async-dpath: %s: line crit %.2f, %d cone cells, %d connections, D %.0f ps; top: %s -> %s (%.0f)%s\n",
+                     uname[u].c_str() + 14, uc[u], ncell[u], int(top.size()), D[u],
+                     top.empty() ? "-" : top[0]->ni->name.c_str(ctx),
+                     top.empty() ? "-" : top[0]->ni->users.at(top[0]->i).cell->name.c_str(ctx),
+                     top.empty() ? 0.0 : top[0]->path,
+                     top.size() > 1 ? stringf(", next %.0f", top[1]->path).c_str() : "");
         }
     }
     int nset = 0;
