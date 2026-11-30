@@ -1114,6 +1114,52 @@ double direct_delay(const Context *ctx, const NetInfo *ni, const PortRef &usr)
             best = direct_ps[h.phys];
     return best;
 }
+// after routing (NEXTPNR_DIRECT): of the LUT -> LUT connections whose driver reaches the pin they are on through a direct
+// pip, how many the router put on it (the route into the sink: one switch pip OUTBOUND -> PINFEED and no other)
+void direct_report(Context *ctx)
+{
+    if (!direct_on())
+        return;
+    NetCriticalityMap crit;
+    get_criticalities(ctx, &crit);
+    static const int i_outbound = ctx->id("OUTBOUND").index, i_output = ctx->id("OUTPUT").index,
+                     i_pinfeed = ctx->id("PINFEED").index;
+    int poss[2] = {0, 0}, real[2] = {0, 0}, a6[2] = {0, 0};
+    for (auto &np : ctx->nets) {
+        NetInfo *ni = np.second.get();
+        if (ni->wires.empty() || ni->driver.cell == nullptr)
+            continue;
+        auto fc = crit.find(ni->name);
+        for (size_t i = 0; i < ni->users.size(); i++) {
+            const PortRef &u = ni->users.at(i);
+            if (direct_delay(ctx, ni, u) < 0)
+                continue;
+            int k = (fc != crit.end() && i < fc->second.criticality.size() && fc->second.criticality.at(i) >= 0.5) ? 1 : 0;
+            poss[k]++;
+            a6[k] += u.port == id_A6;
+            WireId w = ctx->getNetinfoSinkWire(ni, u);
+            bool direct = false, other = false;
+            for (int hop = 0; hop < 64 && w != WireId() && ni->wires.count(w); hop++) {
+                PipId p = ni->wires.at(w).pip;
+                if (p == PipId())
+                    break;
+                const auto &pd = ctx->locInfo(p).pip_data[p.index];
+                if (pd.flags == PIP_TILE_ROUTING) {
+                    int si = ctx->wireIntent(ctx->getPipSrcWire(p)), di = ctx->wireIntent(ctx->getPipDstWire(p));
+                    if (si == i_outbound && di == i_pinfeed)
+                        direct = true;
+                    else if (!(si == i_output && di == i_outbound) && si != i_pinfeed)
+                        other = true;
+                }
+                w = ctx->getPipSrcWire(p);
+            }
+            real[k] += direct && !other;
+        }
+    }
+    log_info("direct pips after routing: critical (>= 0.5) LUT connections that can take one: %d (%d on A6), on one: "
+             "%d; the rest: %d can, %d do\n", poss[1], a6[1], real[1], poss[0], real[0]);
+}
+
 // for the A6 pass: the judge's delay of a direct pip from the net's driver into physical A6 of the LUT at sink_bel (-1 if
 // none), and into the best of physical A1-A5 reaching logical pin `as` (-1 if none)
 double direct_delay_to(const Context *ctx, const NetInfo *ni, BelId sink_bel, IdString as)

@@ -52,6 +52,8 @@ struct DirectHop
     int phys;
 };
 const std::vector<DirectHop> &direct_hops(const Context *ctx, BelId src, IdString src_pin);
+// after routing: how many connections that can take a direct pip do (log)
+void direct_report(Context *ctx);
 
 NEXTPNR_NAMESPACE_END
 

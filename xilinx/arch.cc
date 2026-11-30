@@ -2810,6 +2810,7 @@ bool Arch::route()
         timing_analysis(getCtx(), true /* slack_histogram */, true /* print_fmax */, true /* print_path */,
                         false /* warn_on_failure */);
     async_period(getCtx(), "after routing");
+    direct_report(getCtx());
     // NEXTPNR_ASYNC_DPATH_LOG=3: one more criticality pass on the routed delays, so DPATH logs each unit's longest data
     // path as routed (during routing it is computed once, before any net has wires)
     if (const char *e = getenv("NEXTPNR_ASYNC_DPATH_LOG"))
