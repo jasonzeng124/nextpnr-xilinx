@@ -992,11 +992,158 @@ bool async_timing_requested()
     return (f != nullptr && *f) || tf_on();
 }
 
-double async_wire_estimate(const Context *ctx, const NetInfo *ni, const PortRef &usr, double band)
+// NEXTPNR_DIRECT=1: the CLB's direct pips.  Each switch tile has 144 pips LOGIC_OUTS -> IMUX: every LUT / mux / flop
+// output of a CLB reaches six LUT input pins of the same CLB through one switch-tile pip, where any other connection
+// leaves the tile and comes back (NL1BEG -> FAN_ALT -> FAN_BOUNCE -> IMUX).  The judge (prjxray SDF, flow column, LUT ->
+// LUT hops inside one CLB of test_stdint s1's route, npnr/tools/lut_hops.py): through a direct pip into physical A6
+// ~100 ps, A5 ~160, A4 ~230, A3 ~265, A2 ~390, A1 ~400; without one ~270-330 in the CLB, ~440 one CLB away.
+// direct_hops(bel, pin): the (sink LUT bel, logical pin, physical pin) a cell output reaches that way: a search from the
+// output's bel pin wire through the site's exit pips, one LOGIC_OUTS -> IMUX pip, the site entry and the LUT's
+// permutation pips (physical pin A_i -> logical pin; A6 has none: physical A6 is logical A6).
+struct DirectHop
+{
+    BelId bel;
+    IdString pin;
+    int phys;
+};
+static const double direct_ps[6] = {400, 390, 265, 230, 160, 100};
+bool direct_on()
+{
+    static const bool on = env_d("NEXTPNR_DIRECT", 0) > 0;
+    return on;
+}
+const std::vector<DirectHop> &direct_hops(const Context *ctx, BelId src, IdString src_pin)
+{
+    static std::unordered_map<uint64_t, std::vector<DirectHop>> cache;
+    uint64_t key = (uint64_t(uint32_t(src.tile)) << 40) ^ (uint64_t(uint32_t(src.index)) << 20) ^ uint64_t(src_pin.index);
+    auto it = cache.find(key);
+    if (it != cache.end())
+        return it->second;
+    auto &out = cache[key];
+    WireId w0 = ctx->getBelPinWire(src, src_pin);
+    if (w0 == WireId())
+        return out;
+    auto record = [&](WireId w, int phys) {
+        for (auto bp : ctx->getWireBelPins(w)) {
+            if (ctx->getBelType(bp.bel) != id_SLICE_LUTX)
+                continue;
+            const std::string pn = bp.pin.str(ctx);
+            if (pn.size() != 2 || pn[0] != 'A' || pn[1] < '1' || pn[1] > '6')
+                continue;
+            int ph = phys >= 0 ? phys : pn[1] - '1';
+            bool dup = false;
+            for (auto &h : out)
+                if (h.bel == bp.bel && h.pin == bp.pin) {
+                    if (direct_ps[ph] < direct_ps[h.phys])
+                        h.phys = ph;
+                    dup = true;
+                }
+            if (!dup)
+                out.push_back(DirectHop{bp.bel, bp.pin, ph});
+        }
+    };
+    struct St
+    {
+        WireId w;
+        bool used;
+    };
+    std::vector<St> q{{w0, false}};
+    static int dbg_left = int(env_d("NEXTPNR_DIRECT_DEBUG", 0));
+    bool dbg = dbg_left > 0;
+    if (dbg) {
+        dbg_left--;
+        log_info("direct: search from %s pin %s (wire %s, intent %s)\n", ctx->getBelName(src).c_str(ctx),
+                 src_pin.c_str(ctx), ctx->getWireName(w0).c_str(ctx), IdString(ctx->wireIntent(w0)).c_str(ctx));
+    }
+    std::unordered_set<std::string> seen;
+    auto wkey = [](WireId w, bool u) { return std::to_string(w.tile) + "/" + std::to_string(w.index) + (u ? "u" : "n"); };
+    seen.insert(wkey(w0, false));
+    for (size_t qi = 0; qi < q.size() && q.size() < 20000; qi++) {
+        St st = q[qi];
+        if (st.used)
+            record(st.w, -1);
+        for (PipId p : ctx->getPipsDownhill(st.w)) {
+            const auto &pd = ctx->locInfo(p).pip_data[p.index];
+            WireId dw = ctx->getPipDstWire(p);
+            bool used = st.used;
+            if (dbg && qi < 40)
+                log_info("direct:   [%d%s] %s -> %s flags %d intents %s -> %s\n", int(qi), st.used ? " used" : "",
+                         ctx->getWireName(st.w).c_str(ctx), ctx->getWireName(dw).c_str(ctx), int(pd.flags),
+                         IdString(ctx->wireIntent(st.w)).c_str(ctx), IdString(ctx->wireIntent(dw)).c_str(ctx));
+            if (pd.flags == PIP_TILE_ROUTING) {
+                // the CLB's output into its switch tile (OUTPUT -> OUTBOUND, LOGIC_OUTS), one switch pip from LOGIC_OUTS
+                // straight to an IMUX (PINFEED), and the IMUX into the CLB; nothing else
+                // (debug: NEXTPNR_DIRECT_DEBUG=-1 follows every tile pip for two steps after LOGIC_OUTS, to read the intents)
+                int si = ctx->wireIntent(st.w), di = ctx->wireIntent(dw);
+                static const int i_outbound = ctx->id("OUTBOUND").index, i_output = ctx->id("OUTPUT").index,
+                                 i_pinfeed = ctx->id("PINFEED").index;
+                if (!used && si == i_output && di == i_outbound) {
+                } else if (!used && si == i_outbound && di == i_pinfeed) {
+                    used = true;
+                } else if (used && si == i_pinfeed) {
+                } else {
+                    if (dbg && qi < 40)
+                        log_info("direct:     (not followed)\n");
+                    continue;
+                }
+            } else if (pd.flags == PIP_LUT_PERMUTATION) {
+                if (used)
+                    record(dw, (pd.extra_data >> 4) & 0xF);
+                continue;
+            } else if (pd.flags != PIP_SITE_ENTRY && pd.flags != PIP_SITE_EXIT && pd.flags != PIP_SITE_INTERNAL) {
+                continue;
+            }
+            if (!seen.insert(wkey(dw, used)).second)
+                continue;
+            q.push_back(St{dw, used});
+        }
+    }
+    if (dbg) {
+        log_info("direct: %d wires searched, %d LUT pins reached\n", int(q.size()), int(out.size()));
+        for (auto &h : out)
+            log_info("direct:   -> %s pin %s physical A%d\n", ctx->getBelName(h.bel).c_str(ctx), h.pin.c_str(ctx),
+                     h.phys + 1);
+    }
+    return out;
+}
+// the judge's delay of the connection (net, user) through a direct pip into the pin it is on, or -1 if it has none
+double direct_delay(const Context *ctx, const NetInfo *ni, const PortRef &usr)
+{
+    const CellInfo *dc = ni->driver.cell, *sc = usr.cell;
+    if (dc == nullptr || sc == nullptr || dc->bel == BelId() || sc->bel == BelId() || sc->type != id_SLICE_LUTX)
+        return -1;
+    if (dc->bel.tile != sc->bel.tile)
+        return -1;
+    double best = -1;
+    for (auto &h : direct_hops(ctx, dc->bel, ni->driver.port))
+        if (h.bel == sc->bel && h.pin == usr.port && (best < 0 || direct_ps[h.phys] < best))
+            best = direct_ps[h.phys];
+    return best;
+}
+// for the A6 pass: the judge's delay of a direct pip from the net's driver into physical A6 of the LUT at sink_bel (-1 if
+// none), and into the best of physical A1-A5 reaching logical pin `as` (-1 if none)
+double direct_delay_to(const Context *ctx, const NetInfo *ni, BelId sink_bel, IdString as)
+{
+    const CellInfo *dc = ni->driver.cell;
+    if (dc == nullptr || dc->bel == BelId() || sink_bel == BelId() || dc->bel.tile != sink_bel.tile)
+        return -1;
+    double best = -1;
+    for (auto &h : direct_hops(ctx, dc->bel, ni->driver.port))
+        if (h.bel == sink_bel && h.pin == as && (best < 0 || direct_ps[h.phys] < best))
+            best = direct_ps[h.phys];
+    return best;
+}
+
+double async_wire_estimate(const Context *ctx, const NetInfo *ni, const PortRef &usr, double band, bool allow_direct)
 {
     const CellInfo *dc = ni->driver.cell, *sc = usr.cell;
     if (dc == nullptr || sc == nullptr || dc->bel == BelId() || sc->bel == BelId())
         return -1;
+    if (allow_direct && direct_on()) {
+        double dd = direct_delay(ctx, ni, usr);
+        if (dd >= 0)
+            return dd;
+    }
     int x0, y0, x1, y1;
     if (slice_xy(ctx, dc->bel, x0, y0) && slice_xy(ctx, sc->bel, x1, y1)) {
         // fitted on the event graph's own arcs of v14 binary_search s1 (541 control connections, r 0.848, rms 105 ps):

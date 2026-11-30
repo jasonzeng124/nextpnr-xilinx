@@ -2591,7 +2591,7 @@ void Arch::assignCriticalA6()
         bool swap;
     };
     std::vector<Move> moves;
-    int alone = 0;
+    int alone = 0, direct_a6 = 0;
     for (auto &cp : cells) {
         CellInfo *ci = cp.second.get();
         if (ci->type != id_SLICE_LUTX || ci->bel == BelId() || ci->lutInfo.is_memory || ci->lutInfo.is_srl)
@@ -2620,6 +2620,60 @@ void Arch::assignCriticalA6()
         NetInfo *n6 = get_net_or_empty(ci, id_A6);
         if (n6 != nullptr && (n6->name == id("$PACKER_VCC_NET") || n6->name == id("$PACKER_GND_NET")))
             continue;
+        if (direct_on()) {
+            // NEXTPNR_DIRECT: A6 goes to the input it helps most, crit x (its delay off A6 - its delay on A6), where an
+            // input whose driver reaches a pin of this LUT through a direct pip is priced at that pip (A6 ~100 ps; A5
+            // ~160 ...), and otherwise at the placement estimate, A6 saving ~100 ps of site-pin delay on it
+            auto gain = [&](int k) -> double {
+                NetInfo *ni = get_net_or_empty(ci, ports[k]);
+                if (ni == nullptr || ni->name == id("$PACKER_VCC_NET") || ni->name == id("$PACKER_GND_NET"))
+                    return -1;
+                size_t ui = 0;
+                for (; ui < ni->users.size(); ui++)
+                    if (ni->users.at(ui).cell == ci && ni->users.at(ui).port == ports[k])
+                        break;
+                if (ui == ni->users.size())
+                    return -1;
+                double gen = async_wire_estimate(getCtx(), ni, ni->users.at(ui), 0.288, false);
+                if (gen < 0)
+                    gen = 400;
+                double off = -1;
+                for (int j = 0; j < 5; j++) {
+                    double d = direct_delay_to(getCtx(), ni, ci->bel, ports[j]);
+                    if (d >= 0 && (off < 0 || d < off))
+                        off = d;
+                }
+                if (off < 0)
+                    off = gen;
+                double on = direct_delay_to(getCtx(), ni, ci->bel, id_A6);
+                if (on < 0)
+                    on = std::max(100.0, gen - 100);
+                return off - on;
+            };
+            double bs = 0;
+            int bk = -1;
+            for (int k = 0; k < 6; k++) {
+                float c = crit_of(ci, ports[k]);
+                if (c < min_crit)
+                    continue;
+                double g = gain(k);
+                if (g <= 0)
+                    continue;
+                if (c * g > bs) {
+                    bs = c * g;
+                    bk = k;
+                }
+            }
+            if (bk < 0 || bk == 5)
+                continue;
+            {
+                NetInfo *nk = get_net_or_empty(ci, ports[bk]);
+                if (nk != nullptr && direct_delay_to(getCtx(), nk, ci->bel, id_A6) >= 0)
+                    ++direct_a6;
+            }
+            moves.push_back(Move{ci, ports[bk], n6 != nullptr});
+            continue;
+        }
         if (n6 != nullptr && crit_of(ci, id_A6) >= best)
             continue;
         moves.push_back(Move{ci, ports[bi], n6 != nullptr});
@@ -2653,6 +2707,29 @@ void Arch::assignCriticalA6()
     }
     log_info("LUT A6: %d LUTs alone in their LUT6 slot; most critical input moved to A6 on %d, swapped with A6's on %d "
              "(NEXTPNR_LUT_A6, crit > %.2f)\n", alone, moved, swapped, min_crit);
+    if (direct_on()) {
+        // the critical connections into LUTs (crit >= min_crit) that sit on a direct pip after this pass
+        int nconn = 0, ndir = 0, ndir6 = 0;
+        for (auto &cp : cells) {
+            CellInfo *ci = cp.second.get();
+            if (ci->type != id_SLICE_LUTX || ci->bel == BelId())
+                continue;
+            for (int k = 0; k < 6; k++) {
+                NetInfo *ni = get_net_or_empty(ci, ports[k]);
+                if (ni == nullptr || crit_of(ci, ports[k]) < min_crit)
+                    continue;
+                ++nconn;
+                double d = direct_delay_to(getCtx(), ni, ci->bel, ports[k]);
+                if (d >= 0) {
+                    ++ndir;
+                    ndir6 += k == 5;
+                }
+            }
+        }
+        log_info("direct pips (NEXTPNR_DIRECT): A6 given to a direct-pip input on %d LUTs; %d of %d critical LUT inputs "
+                 "(crit > %.2f) can take a direct pip from their driver, %d of them on A6\n", direct_a6, ndir, nconn,
+                 min_crit, ndir6);
+    }
 }
 
 bool Arch::route()

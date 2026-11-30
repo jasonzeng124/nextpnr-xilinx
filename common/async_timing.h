@@ -35,7 +35,14 @@ void async_refine(Context *ctx);
 
 // A placement-time estimate of a connection's wire delay in the judge's units (prjxray Elmore at the flow column's
 // band 0.288), fitted on a routed v14 kernel (npnr/tools/fit_wire.py); -1 when either end is unplaced.
-double async_wire_estimate(const Context *ctx, const NetInfo *net, const PortRef &sink, double band = 0.288);
+double async_wire_estimate(const Context *ctx, const NetInfo *net, const PortRef &sink, double band = 0.288,
+                           bool allow_direct = true);
+
+// NEXTPNR_DIRECT=1 (default off): the CLB's direct LOGIC_OUTS -> IMUX pips priced in the estimate above, and in the A6
+// pass.  direct_on(): the knob; direct_delay_to(): the judge's delay (ps, flow column) of a direct pip from the net's
+// driver into logical pin `as` of the LUT at sink_bel, -1 if there is none.
+bool direct_on();
+double direct_delay_to(const Context *ctx, const NetInfo *net, BelId sink_bel, IdString as);
 
 NEXTPNR_NAMESPACE_END
 
