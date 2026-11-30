@@ -39,6 +39,8 @@
 #include <sstream>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <unordered_map>
 #include <vector>
 #include "log.h"
 #include "nextpnr.h"
@@ -66,7 +68,7 @@ struct AState
     std::vector<std::vector<std::string>> names;
     std::vector<AArc> arcs;
     int mapped = 0;
-    double scale = 0.15, data_k = 0;
+    double scale = 0.15, data_k = 0, dpath_k = 0;
     bool keep_sta = false;
     int calls = 0;
     // results of the last evaluation
@@ -114,6 +116,7 @@ bool load(Context *ctx)
     S.file = f;
     S.scale = env_d("NEXTPNR_ASYNC_SCALE", 0.15);
     S.data_k = env_d("NEXTPNR_ASYNC_DATA", 0);
+    S.dpath_k = env_d("NEXTPNR_ASYNC_DPATH", 0);
     S.keep_sta = env_d("NEXTPNR_ASYNC_KEEP_STA", 0) != 0;
     std::ifstream in(f);
     if (!in)
@@ -172,9 +175,10 @@ bool load(Context *ctx)
         }
     }
     log_info("async-timing: template %s: P %.0f ps, %d nodes, %d arcs, %d mapped to (net, sink cell) connections; "
-             "window %.2f P%s%s\n",
+             "window %.2f P%s%s%s\n",
              f, S.P0, S.n, int(S.arcs.size()), S.mapped, S.scale, S.keep_sta ? ", analyser kept on unnamed nets" : "",
-             S.data_k > 0 ? stringf(", data paths at %.2f x their line", S.data_k).c_str() : "");
+             S.data_k > 0 ? stringf(", data paths at %.2f x their line", S.data_k).c_str() : "",
+             S.dpath_k > 0 ? stringf(", data paths by slack at %.2f x their line", S.dpath_k).c_str() : "");
     S.ok = !S.arcs.empty();
     return S.ok;
 }
@@ -344,6 +348,210 @@ void evaluate(Context *ctx)
 
 } // namespace
 
+namespace {
+
+// NEXTPNR_ASYNC_DPATH=k (default 0: off).  In the flow a matched delay line is sized to cover the data of its
+// operator, so the period's share of a critical line follows that DATA's delay, not the line's own hops (a faster line
+// just gets more elements).  For every unit whose delay line has a critical arc in the graph (criticality uc), its
+// data cone -- the unit's kernel cells that are neither delay-line elements, nor latches (".lat."), nor handshake cells
+// (the drivers of the graph's nodes) -- is timed as a DAG from the nets entering it (latch outputs, other units: time
+// 0) to the connections leaving it, with the current wire delays (net_wire: routed, else the placement estimate) and
+// nextpnr's own cell arcs (x 0.6, about the judge's band); D = the cone's longest path.  Each connection into, inside
+// or out of the cone gets k * uc * max(0, 1 - slack / (0.25 D)), its slack measured against D: the inputs on the path
+// that sets the line's length become critical, so the placer keeps them short and NEXTPNR_LUT_A6 / the pin delays
+// give them the fast LUT pins.  Returns the number of connections it raised.
+int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unordered_map<std::string, float> &unit_crit)
+{
+    static std::unordered_set<IdString> hs; // handshake cells: the graph's sink cells and its nets' drivers
+    if (hs.empty()) {
+        for (auto &a : S.arcs) {
+            hs.insert(a.sink);
+            if (a.ni != nullptr && a.ni->driver.cell != nullptr)
+                hs.insert(a.ni->driver.cell->name);
+        }
+    }
+    // the cones: cell -> unit index; unit -> its line's criticality
+    std::unordered_map<const CellInfo *, int> unit_of;
+    std::vector<float> uc;
+    std::unordered_map<std::string, int> uidx;
+    for (auto &cp : ctx->cells) {
+        const CellInfo *ci = cp.second.get();
+        const std::string &cn = ci->name.str(ctx);
+        if (cn.compare(0, 14, "bridge_i.udut.") != 0 || cn.find(".chain.g[") != std::string::npos ||
+            cn.find(".lat.") != std::string::npos || hs.count(ci->name))
+            continue;
+        std::string u = cn.substr(0, cn.find('.', 14));
+        auto it = unit_crit.find(u);
+        if (it == unit_crit.end() || it->second <= 0)
+            continue;
+        auto ins = uidx.emplace(u, int(uc.size()));
+        if (ins.second)
+            uc.push_back(it->second);
+        unit_of[ci] = ins.first->second;
+    }
+    if (unit_of.empty())
+        return 0;
+    auto in_cone = [&](const CellInfo *c, int u) {
+        auto it = unit_of.find(c);
+        return it != unit_of.end() && it->second == u;
+    };
+    auto cell_d = [&](const CellInfo *c, IdString from, IdString to) -> double {
+        DelayInfo d;
+        if (ctx->getCellDelay(c, from, to, d))
+            return 0.6 * d.maxDelay();
+        return -1;
+    };
+    // topological order of the cone cells (edges within one unit), Kahn
+    std::unordered_map<const CellInfo *, int> indeg;
+    for (auto &cu : unit_of) {
+        const CellInfo *c = cu.first;
+        int n = 0;
+        for (auto &pp : c->ports)
+            if (pp.second.type == PORT_IN && pp.second.net != nullptr && pp.second.net->driver.cell != nullptr &&
+                in_cone(pp.second.net->driver.cell, cu.second))
+                n++;
+        indeg[c] = n;
+    }
+    std::vector<const CellInfo *> order, q;
+    for (auto &d : indeg)
+        if (d.second == 0)
+            q.push_back(d.first);
+    while (!q.empty()) {
+        const CellInfo *c = q.back();
+        q.pop_back();
+        order.push_back(c);
+        int u = unit_of.at(c);
+        for (auto &pp : c->ports) {
+            if (pp.second.type != PORT_OUT || pp.second.net == nullptr)
+                continue;
+            for (auto &usr : pp.second.net->users)
+                if (usr.cell != nullptr && in_cone(usr.cell, u) && --indeg[usr.cell] == 0)
+                    q.push_back(usr.cell);
+        }
+    }
+    // (cells left with indegree > 0 sit on a combinational loop inside a cone: they keep arrival 0 / depth 0)
+    auto wire = [&](const NetInfo *ni, size_t i) { return net_wire(ctx, ni, i, 0.288, 300); };
+    std::unordered_map<const NetInfo *, double> arr; // arrival at a cone cell's output net (from the cone's inputs)
+    auto src_arr = [&](const NetInfo *ni, int u) -> double {
+        if (ni->driver.cell == nullptr || !in_cone(ni->driver.cell, u))
+            return 0;
+        auto it = arr.find(ni);
+        return it == arr.end() ? 0 : it->second;
+    };
+    auto user_index = [&](const NetInfo *ni, const CellInfo *c, IdString port) -> int {
+        for (size_t i = 0; i < ni->users.size(); i++)
+            if (ni->users.at(i).cell == c && ni->users.at(i).port == port)
+                return int(i);
+        return -1;
+    };
+    for (const CellInfo *c : order) {
+        int u = unit_of.at(c);
+        for (auto &op : c->ports) {
+            if (op.second.type != PORT_OUT || op.second.net == nullptr)
+                continue;
+            double a = 0;
+            for (auto &ip : c->ports) {
+                if (ip.second.type != PORT_IN || ip.second.net == nullptr)
+                    continue;
+                double cd = cell_d(c, ip.first, op.first);
+                if (cd < 0)
+                    continue;
+                int i = user_index(ip.second.net, c, ip.first);
+                if (i < 0)
+                    continue;
+                a = std::max(a, src_arr(ip.second.net, u) + wire(ip.second.net, i) + cd);
+            }
+            arr[op.second.net] = a;
+        }
+    }
+    // depth: the longest path from a cone cell's output net to the cone's exits
+    std::unordered_map<const NetInfo *, double> dep;
+    auto tail = [&](const CellInfo *c, IdString in_port, int u) -> double {
+        // from a cone cell's input pin through the cell to the exits
+        double t = -1;
+        for (auto &op : c->ports) {
+            if (op.second.type != PORT_OUT || op.second.net == nullptr)
+                continue;
+            double cd = cell_d(c, in_port, op.first);
+            if (cd < 0)
+                continue;
+            auto it = dep.find(op.second.net);
+            t = std::max(t, cd + (it == dep.end() ? 0 : it->second));
+        }
+        return t < 0 ? 0 : t;
+    };
+    for (auto it = order.rbegin(); it != order.rend(); ++it) {
+        const CellInfo *c = *it;
+        int u = unit_of.at(c);
+        for (auto &op : c->ports) {
+            if (op.second.type != PORT_OUT || op.second.net == nullptr)
+                continue;
+            const NetInfo *ni = op.second.net;
+            double d = 0;
+            for (size_t i = 0; i < ni->users.size(); i++) {
+                const CellInfo *sc = ni->users.at(i).cell;
+                if (sc == nullptr)
+                    continue;
+                double w = wire(ni, i);
+                d = std::max(d, w + (in_cone(sc, u) ? tail(sc, ni->users.at(i).port, u) : 0));
+            }
+            dep[ni] = d;
+        }
+    }
+    // each connection touching a cone: its path through the cone, the unit's longest, the criticality
+    struct Conn
+    {
+        NetInfo *ni;
+        size_t i;
+        int u;
+        double path;
+    };
+    std::vector<Conn> conns;
+    std::vector<double> D(uc.size(), 0);
+    for (auto &np : ctx->nets) {
+        NetInfo *ni = np.second.get();
+        const CellInfo *dc = ni->driver.cell;
+        int du = -1;
+        if (dc != nullptr) {
+            auto it = unit_of.find(dc);
+            if (it != unit_of.end())
+                du = it->second;
+        }
+        for (size_t i = 0; i < ni->users.size(); i++) {
+            const CellInfo *sc = ni->users.at(i).cell;
+            if (sc == nullptr)
+                continue;
+            auto it = unit_of.find(sc);
+            int su = it == unit_of.end() ? -1 : it->second;
+            int u = su >= 0 ? su : du; // into / inside a cone, else out of the driver's cone
+            if (u < 0)
+                continue;
+            double path = src_arr(ni, u) + wire(ni, i) + (su == u ? tail(sc, ni->users.at(i).port, u) : 0);
+            conns.push_back(Conn{ni, i, u, path});
+            D[u] = std::max(D[u], path);
+        }
+    }
+    int nset = 0;
+    for (auto &c : conns) {
+        if (D[c.u] <= 0)
+            continue;
+        double slack = D[c.u] - c.path;
+        float cr = float(S.dpath_k * uc[c.u] * std::max(0.0, 1.0 - slack / (0.25 * D[c.u])));
+        if (cr <= 0)
+            continue;
+        auto &nc = (*net_crit)[c.ni->name];
+        if (nc.criticality.size() != c.ni->users.size())
+            nc.criticality.resize(c.ni->users.size(), 0.0f);
+        if (cr > nc.criticality.at(c.i)) {
+            nc.criticality.at(c.i) = std::min(cr, 1.0f);
+            nset++;
+        }
+    }
+    return nset;
+}
+
+} // namespace
+
 bool async_timing_requested()
 {
     const char *f = getenv("NEXTPNR_ASYNC_GRAPH");
@@ -426,7 +634,7 @@ bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit)
                 set++;
             }
         }
-        if (S.data_k > 0 && c > 0) {
+        if ((S.data_k > 0 || S.dpath_k > 0) && c > 0) {
             const std::string &cn = a.sink.str(ctx);
             size_t p = cn.find(".chain.g[");
             if (p != std::string::npos && cn.compare(0, 14, "bridge_i.udut.") == 0) {
@@ -471,13 +679,17 @@ bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit)
             }
         }
     }
+    int pset = 0;
+    if (S.dpath_k > 0 && !unit_crit.empty())
+        pset = data_path_crit(ctx, net_crit, unit_crit);
     if (S.calls <= 3 || (S.calls % 10) == 0) {
         int ncrit = 0;
         for (double c : S.crit)
             ncrit += c > 0.5;
-        log_info("async-timing: call %d: period %.0f ps, %d of %d arcs above criticality 0.5, %d connections set%s\n",
+        log_info("async-timing: call %d: period %.0f ps, %d of %d arcs above criticality 0.5, %d connections set%s%s\n",
                  S.calls, S.lam, ncrit, int(S.arcs.size()), set,
-                 S.data_k > 0 ? stringf(", %d data connections", dset).c_str() : "");
+                 S.data_k > 0 ? stringf(", %d data connections", dset).c_str() : "",
+                 S.dpath_k > 0 ? stringf(", %d data-path connections", pset).c_str() : "");
     }
     return true;
 }
