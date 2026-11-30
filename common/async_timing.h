@@ -42,6 +42,7 @@ double async_wire_estimate(const Context *ctx, const NetInfo *net, const PortRef
 // pass.  direct_on(): the knob; direct_delay_to(): the judge's delay (ps, flow column) of a direct pip from the net's
 // driver into logical pin `as` of the LUT at sink_bel, -1 if there is none.
 bool direct_on();
+bool est2_on();
 double direct_delay_to(const Context *ctx, const NetInfo *net, BelId sink_bel, IdString as);
 // the (sink LUT bel, logical pin, physical pin 0..5 = A1..A6) a cell output (bel, bel pin) reaches through one direct
 // pip (cached)

@@ -1000,7 +1000,16 @@ bool async_timing_requested()
 // direct_hops(bel, pin): the (sink LUT bel, logical pin, physical pin) a cell output reaches that way: a search from the
 // output's bel pin wire through the site's exit pips, one LOGIC_OUTS -> IMUX pip, the site entry and the LUT's
 // permutation pips (physical pin A_i -> logical pin; A6 has none: physical A6 is logical A6).
-static const double direct_ps[6] = {400, 390, 265, 230, 160, 100};
+static const double direct_ps1[6] = {400, 390, 265, 230, 160, 100};
+// NEXTPNR_EST2=1: the judge's own means over 61 local flow routes (kernel LUT inputs entered through a direct pip,
+// ~38k connections, flow column at band 0.288; fanout moves them ~3 ps a doubling): A1 462 .. A6 126
+static const double direct_ps2[6] = {462, 407, 321, 250, 184, 126};
+bool est2_on()
+{
+    static const bool on = env_d("NEXTPNR_EST2", 0) > 0;
+    return on;
+}
+static const double *const direct_ps = est2_on() ? direct_ps2 : direct_ps1;
 bool direct_on()
 {
     static const bool on = env_d("NEXTPNR_DIRECT", 0) > 0;
@@ -1179,12 +1188,28 @@ double async_wire_estimate(const Context *ctx, const NetInfo *ni, const PortRef 
     const CellInfo *dc = ni->driver.cell, *sc = usr.cell;
     if (dc == nullptr || sc == nullptr || dc->bel == BelId() || sc->bel == BelId())
         return -1;
+    double dd = -1;
     if (allow_direct && direct_on()) {
-        double dd = direct_delay(ctx, ni, usr);
-        if (dd >= 0)
+        dd = direct_delay(ctx, ni, usr);
+        if (dd >= 0 && !est2_on())
             return dd;
     }
     int x0, y0, x1, y1;
+    if (est2_on() && slice_xy(ctx, dc->bel, x0, y0) && slice_xy(ctx, sc->bel, x1, y1)) {
+        // NEXTPNR_EST2=1: refitted on the judge's wire of ~105k kernel LUT inputs NOT entered through a direct pip, 61
+        // local flow routes made with pin delays + A6 (+ DIRECT), least squares, rms 147 ps (the fit below: 174 on the
+        // same data). A same-slice hop without a direct pip bounces out of the CLB and back, onto whatever pin is left:
+        // the judge's mean 499 ps, where the fit below says 344 -- cheaper than a hop one row away (440). The cheaper of
+        // this and the direct pip (the router can take either).
+        double dx = std::abs(x0 / 2 - x1 / 2), dy = std::abs(y0 - y1);
+        double ss = (x0 == x1 && y0 == y1) ? 1 : 0;
+        double sc2 = (ss == 0 && x0 / 2 == x1 / 2 && y0 == y1) ? 1 : 0;
+        double lf = std::log2(std::max<size_t>(1, ni->users.size()));
+        double e = 306.1 + 93.8 * ss + 9.1 * sc2 + 74.7 * dx + 26.0 * dy + 10.0 * std::min(dy, 3.0) -
+                   33.0 * std::min(dx, 2.0) + 49.1 * lf + 616.7 * (band - 0.288);
+        e = std::max(150.0, e);
+        return dd >= 0 ? std::min(dd, e) : e;
+    }
     if (slice_xy(ctx, dc->bel, x0, y0) && slice_xy(ctx, sc->bel, x1, y1)) {
         // fitted on the event graph's own arcs of v14 binary_search s1 (541 control connections, r 0.848, rms 105 ps):
         // ~350 ps in one CLB at the flow column, ~49 ps per row for the first three and 16 after, ~71 per CLB column
