@@ -43,6 +43,15 @@ double async_wire_estimate(const Context *ctx, const NetInfo *net, const PortRef
 // driver into logical pin `as` of the LUT at sink_bel, -1 if there is none.
 bool direct_on();
 double direct_delay_to(const Context *ctx, const NetInfo *net, BelId sink_bel, IdString as);
+// the (sink LUT bel, logical pin, physical pin 0..5 = A1..A6) a cell output (bel, bel pin) reaches through one direct
+// pip (cached)
+struct DirectHop
+{
+    BelId bel;
+    IdString pin;
+    int phys;
+};
+const std::vector<DirectHop> &direct_hops(const Context *ctx, BelId src, IdString src_pin);
 
 NEXTPNR_NAMESPACE_END
 

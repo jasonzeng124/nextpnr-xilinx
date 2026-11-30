@@ -39,6 +39,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vector>
+#include "async_timing.h"
 #include "log.h"
 #include "place_common.h"
 #include "timing.h"
@@ -358,6 +359,10 @@ class SAPlacer
                     crit_exp = float(atof(e));
             if (getenv("NEXTPNR_REFINE_LAMBDA") || getenv("NEXTPNR_REFINE_CRIT_EXP"))
                 log_info("SA refinement: lambda %.2f, criticality exponent %.1f\n", lambda, crit_exp);
+            if (const char *e = getenv("NEXTPNR_DIRECT_MOVES"))
+                direct_moves = direct_on() && atoi(e) > 0;
+            if (direct_moves)
+                log_info("SA refinement: direct-pip moves (NEXTPNR_DIRECT_MOVES)\n");
         }
 
         // Main simulated annealing loop
@@ -379,6 +384,13 @@ class SAPlacer
                     // the new position is valid/worthwhile
                     if (try_bel != BelId() && try_bel != cell->bel)
                         try_swap_position(cell, try_bel);
+                    // asyncfpga3 npnr: NEXTPNR_DIRECT_MOVES=1 (refinement, with NEXTPNR_DIRECT): also try a bel that the
+                    // driver of one of this LUT's critical inputs reaches through a direct pip
+                    if (direct_moves) {
+                        BelId db = direct_bel_for_cell(cell);
+                        if (db != BelId() && db != cell->bel)
+                            try_swap_position(cell, db);
+                    }
                 }
                 // Also try swapping chains, if applicable
                 for (auto cb : chain_basis) {
@@ -497,6 +509,8 @@ class SAPlacer
 
         auto saplace_end = std::chrono::high_resolution_clock::now();
         log_info("SA placement time %.02fs\n", std::chrono::duration<float>(saplace_end - saplace_start).count());
+        if (direct_moves)
+            log_info("SA refinement: %d direct-pip moves proposed\n", n_direct_tries);
 
         // Final post-pacement validitiy check
         extern bool dbg_validity_runtime;
@@ -873,6 +887,43 @@ class SAPlacer
             return false; // stamped cells belong there
         Loc l = ctx->getBelLocation(bel);
         return l.x >= excl_x0 && l.x <= excl_x1 && l.y >= excl_y0 && l.y <= excl_y1;
+    }
+
+    // asyncfpga3 npnr: a bel in the CLB of the driver of one of this LUT's inputs with criticality >= 0.5 (chosen at
+    // random among them) that the driver reaches through a direct LOGIC_OUTS -> IMUX pip on the same logical pin, the
+    // bel of the same kind (6LUT / 5LUT) as the cell's; BelId() if none
+    bool direct_moves = false;
+    int n_direct_tries = 0;
+    BelId direct_bel_for_cell(CellInfo *cell)
+    {
+        if (cell->type != id_SLICE_LUTX || cell->bel == BelId())
+            return BelId();
+        std::vector<std::pair<const NetInfo *, IdString>> crit_in;
+        for (auto &port : cell->ports) {
+            NetInfo *ni = port.second.net;
+            if (port.second.type != PORT_IN || ni == nullptr || ni->driver.cell == nullptr ||
+                ni->driver.cell->bel == BelId())
+                continue;
+            auto f = net_crit.find(ni->name);
+            if (f == net_crit.end())
+                continue;
+            for (size_t i = 0; i < ni->users.size(); i++)
+                if (ni->users.at(i).cell == cell && ni->users.at(i).port == port.first &&
+                    i < f->second.criticality.size() && f->second.criticality.at(i) >= 0.5f)
+                    crit_in.emplace_back(ni, port.first);
+        }
+        if (crit_in.empty())
+            return BelId();
+        auto &pick = crit_in.at(ctx->rng(int(crit_in.size())));
+        int kind = ctx->getBelLocation(cell->bel).z & 0xF;
+        std::vector<BelId> cand;
+        for (auto &h : direct_hops(ctx, pick.first->driver.cell->bel, pick.first->driver.port))
+            if (h.pin == pick.second && h.bel != cell->bel && (ctx->getBelLocation(h.bel).z & 0xF) == kind)
+                cand.push_back(h.bel);
+        if (cand.empty())
+            return BelId();
+        n_direct_tries++;
+        return cand.at(ctx->rng(int(cand.size())));
     }
 
     BelId random_bel_for_cell(CellInfo *cell, int force_z = -1)

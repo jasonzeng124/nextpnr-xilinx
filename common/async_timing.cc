@@ -1000,12 +1000,6 @@ bool async_timing_requested()
 // direct_hops(bel, pin): the (sink LUT bel, logical pin, physical pin) a cell output reaches that way: a search from the
 // output's bel pin wire through the site's exit pips, one LOGIC_OUTS -> IMUX pip, the site entry and the LUT's
 // permutation pips (physical pin A_i -> logical pin; A6 has none: physical A6 is logical A6).
-struct DirectHop
-{
-    BelId bel;
-    IdString pin;
-    int phys;
-};
 static const double direct_ps[6] = {400, 390, 265, 230, 160, 100};
 bool direct_on()
 {
