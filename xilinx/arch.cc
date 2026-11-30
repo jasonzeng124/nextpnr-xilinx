@@ -2729,6 +2729,13 @@ bool Arch::route()
         timing_analysis(getCtx(), true /* slack_histogram */, true /* print_fmax */, true /* print_path */,
                         false /* warn_on_failure */);
     async_period(getCtx(), "after routing");
+    // NEXTPNR_ASYNC_DPATH_LOG=3: one more criticality pass on the routed delays, so DPATH logs each unit's longest data
+    // path as routed (during routing it is computed once, before any net has wires)
+    if (const char *e = getenv("NEXTPNR_ASYNC_DPATH_LOG"))
+        if (atoi(e) >= 3) {
+            NetCriticalityMap tmp;
+            get_criticalities(getCtx(), &tmp);
+        }
     getCtx()->settings[getCtx()->id("route")] = 1;
     archInfoToAttributes();
     return result;

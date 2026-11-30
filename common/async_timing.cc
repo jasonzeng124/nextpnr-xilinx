@@ -587,12 +587,19 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
         auto it = arr.find(ni);
         return it == arr.end() ? 0 : it->second;
     };
+    struct Pred
+    {
+        const NetInfo *in = nullptr;
+        double w = 0, cd = 0;
+    };
+    std::unordered_map<const NetInfo *, Pred> pred; // the input that sets each cone output net's arrival (for the log)
     for (const CellInfo *c : order) {
         int u = unit_of.at(c);
         for (auto &op : c->ports) {
             if (op.second.type != PORT_OUT || op.second.net == nullptr)
                 continue;
             double a = 0;
+            Pred pr;
             for (auto &ip : c->ports) {
                 if (ip.second.type != PORT_IN || ip.second.net == nullptr || is_const(ip.second.net))
                     continue;
@@ -602,9 +609,14 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
                 int i = user_index(ip.second.net, c, ip.first);
                 if (i < 0)
                     continue;
-                a = std::max(a, src_arr(ip.second.net, u) + wire(ip.second.net, i) + cd);
+                double w = wire(ip.second.net, i), t = src_arr(ip.second.net, u) + w + cd;
+                if (t > a) {
+                    a = t;
+                    pr = Pred{ip.second.net, w, cd};
+                }
             }
             arr[op.second.net] = a;
+            pred[op.second.net] = pr;
         }
     }
     // depth: the longest path from a cone cell's output net to the cone's exits
@@ -681,8 +693,13 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
             }
         }
     }
-    static int dbg_calls = 0;
-    if (getenv("NEXTPNR_ASYNC_DPATH_LOG") != nullptr && (dbg_calls++ < 2)) {
+    static int dbg_calls = 0, dbg_routed = 0;
+    const char *dlog = getenv("NEXTPNR_ASYNC_DPATH_LOG");
+    bool routed_now = !conns.empty() && !conns.front().ni->wires.empty();
+    bool dbg = dlog != nullptr && (dbg_calls++ < 2 || (atoi(dlog) >= 3 && routed_now && dbg_routed++ < 1));
+    if (dbg) {
+        if (routed_now)
+            log_info("async-dpath: (routed delays)\n");
         std::vector<std::string> uname(uc.size());
         for (auto &e : uidx)
             uname[e.second] = e.first;
@@ -701,6 +718,75 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
                      top.empty() ? "-" : top[0]->ni->users.at(top[0]->i).cell->name.c_str(ctx),
                      top.empty() ? 0.0 : top[0]->path,
                      top.size() > 1 ? stringf(", next %.0f", top[1]->path).c_str() : "");
+            // NEXTPNR_ASYNC_DPATH_LOG=3: the top path, hop by hop, back from its last connection
+            if (!top.empty() && atoi(getenv("NEXTPNR_ASYNC_DPATH_LOG")) >= 3) {
+                // forward: from the top connection's sink along the deepest outputs to the cone's exit
+                {
+                    const NetInfo *fn = top[0]->ni;
+                    size_t fi = top[0]->i;
+                    for (int hop = 0; hop < 64; hop++) {
+                        const CellInfo *c = fn->users.at(fi).cell;
+                        IdString ip = fn->users.at(fi).port;
+                        if (!in_cone(c, int(u))) {
+                            log_info("async-dpath:   fwd  exit into %s (%s)\n", c->name.c_str(ctx) + 14, c->type.c_str(ctx));
+                            break;
+                        }
+                        const NetInfo *bo = nullptr;
+                        double best = -1, bcd = 0;
+                        for (auto &op : c->ports) {
+                            if (op.second.type != PORT_OUT || op.second.net == nullptr)
+                                continue;
+                            double cd = cell_d(c, ip, op.first);
+                            if (cd < 0)
+                                continue;
+                            auto it = dep.find(op.second.net);
+                            double t = cd + (it == dep.end() ? 0 : it->second);
+                            if (t > best) {
+                                best = t;
+                                bo = op.second.net;
+                                bcd = cd;
+                            }
+                        }
+                        if (bo == nullptr)
+                            break;
+                        size_t bi = 0;
+                        double bw = -1, bt = -1;
+                        for (size_t k = 0; k < bo->users.size(); k++) {
+                            const CellInfo *sc = bo->users.at(k).cell;
+                            if (sc == nullptr)
+                                continue;
+                            double w = wire(bo, k);
+                            double t = w + (in_cone(sc, int(u)) ? tail(sc, bo->users.at(k).port, int(u)) : 0);
+                            if (t > bt) {
+                                bt = t;
+                                bi = k;
+                                bw = w;
+                            }
+                        }
+                        log_info("async-dpath:   fwd  cell %4.0f %s (%s); wire %4.0f\n", bcd, c->name.c_str(ctx) + 14,
+                                 c->type.c_str(ctx), bw);
+                        fn = bo;
+                        fi = bi;
+                    }
+                }
+                const NetInfo *n = top[0]->ni;
+                log_info("async-dpath:   end  wire %4.0f into %s\n", wire(n, top[0]->i),
+                         n->users.at(top[0]->i).cell->name.c_str(ctx) + 14);
+                for (int hop = 0; hop < 64 && n != nullptr; hop++) {
+                    auto it = pred.find(n);
+                    const CellInfo *dcell = n->driver.cell;
+                    if (it == pred.end() || it->second.in == nullptr) {
+                        log_info("async-dpath:   from %s (%s), arrival %.0f\n",
+                                 dcell ? dcell->name.c_str(ctx) + 14 : "-", dcell ? dcell->type.c_str(ctx) : "-",
+                                 dcell ? src_arr(n, int(u)) : 0.0);
+                        break;
+                    }
+                    log_info("async-dpath:   cell %4.0f %s (%s); wire %4.0f from net %s\n", it->second.cd,
+                             dcell ? dcell->name.c_str(ctx) + 14 : "-", dcell ? dcell->type.c_str(ctx) : "-",
+                             it->second.w, it->second.in->name.c_str(ctx));
+                    n = it->second.in;
+                }
+            }
         }
     }
     int nset = 0;
