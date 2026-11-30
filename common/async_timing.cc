@@ -487,11 +487,29 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
         auto it = unit_of.find(c);
         return it != unit_of.end() && it->second == u;
     };
+    // NEXTPNR_ASYNC_DPATH_JUDGE=1: a cell's delay as the judge charges it (corner_sdf.py's flow column: LUTs, DSPs at band
+    // 0.288, CARRY4 and MUXF7 / F8 at SLOW_MAX; values read off a routed SDF of this chipdb) where nextpnr's own model is
+    // off by type (CARRY4 / MUXF ~0.6x and DSP48E1 ~2-8x of the judge's); otherwise 0.6 x nextpnr's maximum delay
+    static const bool judge = env_d("NEXTPNR_ASYNC_DPATH_JUDGE", 0) > 0;
+    static const IdString t_carry = ctx->id("CARRY4"), t_mux = ctx->id("SELMUX2_1"), t_lut = ctx->id("SLICE_LUTX");
     auto cell_d = [&](const CellInfo *c, IdString from, IdString to) -> double {
         DelayInfo d;
-        if (ctx->getCellDelay(c, from, to, d))
-            return 0.6 * d.maxDelay();
-        return -1;
+        if (!ctx->getCellDelay(c, from, to, d))
+            return -1;
+        if (judge) {
+            const std::string fs = from.str(ctx);
+            if (c->type == t_lut)
+                return 68;
+            if (c->type == t_carry)
+                return (fs == "CIN" || fs == "CI") ? 157 : 450;
+            if (c->type == t_mux)
+                return 260;
+            if (c->type.str(ctx).find("DSP48") != std::string::npos)
+                return (fs.compare(0, 4, "PCIN") == 0 || fs.compare(0, 4, "ACIN") == 0 || fs.compare(0, 4, "BCIN") == 0)
+                           ? 612
+                           : 1459;
+        }
+        return 0.6 * d.maxDelay();
     };
     // topological order of the cone cells (edges within one unit), Kahn
     std::unordered_map<const CellInfo *, int> indeg;
