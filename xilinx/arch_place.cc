@@ -420,6 +420,16 @@ bool Arch::xc7_logic_tile_valid(IdString tileType, LogicTileStatus &lts) const
         if (in_used > 5 || l5->lutInfo.output_count == 2 ||
             get_net_or_empty(l5, id_A6) != nullptr)
             return false;
+        // asyncfpga3 npnr: NEXTPNR_NO_LUT5=1 -- a LUT whose output is still named O6 (every LUT pack_luts() made; the
+        // O5 half of a LUT6_2 pair and the carry DI feed-throughs are renamed or constrained) is not legal on a 5LUT
+        // bel here either.  isValidBelForCell() already says so, and fixupPlacement()'s repair pass moves every such
+        // cell to the nearest free valid bel without looking at timing (test_stdint: ~1070 cells, 37 of the 100 arcs
+        // of the critical cycle); HeAP's legaliser and the SA refinement only ask this tile check, so they placed LUTs
+        // where they could not stay.  Constrained children (carry, LUT6_2, MUXF trees) keep their own rules.
+        static const bool no_lut5 = getenv("NEXTPNR_NO_LUT5") != nullptr && atoi(getenv("NEXTPNR_NO_LUT5")) > 0;
+        if (no_lut5 && l5->constr_parent == nullptr && !l5->lutInfo.only_drives_carry &&
+            get_net_or_empty(l5, id_O6) != nullptr)
+            return false;
     }
     // Per-position site-exit (OUTMUX) budget, run UNCONDITIONALLY.  Each
     // letter position has exactly ONE selectable output pin ([A-D]MUX: O5,
@@ -1349,6 +1359,9 @@ void Arch::fixupPlacement()
         }
         if (fixed)
             log_info("post-place repair: relocated %d stranded cluster(s)/cell(s) to valid bels\n", fixed);
+        if (getenv("NEXTPNR_NO_LUT5") != nullptr && atoi(getenv("NEXTPNR_NO_LUT5")) > 0)
+            log_info("post-place repair: %d stranded (NEXTPNR_NO_LUT5: no O6-driving LUT placed on a 5LUT bel)\n",
+                     int(roots.size()));
     }
     for (auto &ts : tileStatus) {
         if (ts.lts == nullptr)
