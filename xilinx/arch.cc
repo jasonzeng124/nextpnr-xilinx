@@ -2506,9 +2506,157 @@ void Arch::findSourceSinkLocations()
 #endif
 }
 
+void Arch::setupLutPinWires()
+{
+    // NEXTPNR_LUT_PIN_DELAY: the source wire of every LUT permutation pip is the site wire of a physical input pin,
+    // and the pip's extra_data names it: (eight << 8) | (physical pin << 4) | logical pin
+    lut_pin_wire.assign(chip_info->num_tiletypes, {});
+    int n = 0, n_a6perm = 0;
+    for (int t = 0; t < chip_info->num_tiletypes; t++) {
+        auto &tt = chip_info->tile_types[t];
+        for (int i = 0; i < tt.num_pips; i++) {
+            auto &pd = tt.pip_data[i];
+            if (pd.flags != PIP_LUT_PERMUTATION)
+                continue;
+            int from = (pd.extra_data >> 4) & 0xF;
+            if (from > 5)
+                continue;
+            if (from == 5 && (pd.extra_data & 0xF) != 5)
+                ++n_a6perm;
+            auto &tbl = lut_pin_wire[t];
+            if (int(tbl.size()) < tt.num_wires)
+                tbl.resize(tt.num_wires, -1);
+            if (tbl[pd.src_index] < 0)
+                ++n;
+            tbl[pd.src_index] = int8_t(from);
+        }
+    }
+    // a pin wire that is part of a node in some tile instance is addressed by its node there
+    int nn = 0;
+    for (int ti = 0; ti < chip_info->num_tiles; ti++) {
+        auto &tin = chip_info->tile_insts[ti];
+        auto &tbl = lut_pin_wire[tin.type];
+        for (int w = 0; w < int(tbl.size()) && w < tin.num_tile_wires; w++) {
+            if (tbl[w] < 0 || tin.tile_wire_to_node[w] < 0)
+                continue;
+            if (lut_pin_node.empty())
+                lut_pin_node.assign(chip_info->num_nodes, -1);
+            lut_pin_node[tin.tile_wire_to_node[w]] = tbl[w];
+            ++nn;
+        }
+    }
+    log_info("LUT pin delays: %d LUT input pin wires (per tile type) and %d nodal ones carry their pin's site-pin "
+             "delay (A1 516 .. A6 5 ps); physical A6 closed to used 5LUT sites (NEXTPNR_LUT_PIN_DELAY); %d permutation pips "
+             "from A6 to another pin (per tile type)\n", n, nn, n_a6perm);
+}
+
+// asyncfpga3 npnr: NEXTPNR_LUT_A6=1 (default off).  The chipdb has no LUT permutation pip from physical A6, so the
+// router can only give an input A6 if the netlist already has it there (logical I5).  A6's site-pin delay is ~5 ps
+// against 112-516 ps for A1..A5 (see lutPinDelayOn), so before routing, every LUT alone in its LUT6 slot (no 5LUT beside
+// it: a fractured LUT6_2 needs A6 = 1; not a memory or SRL) gets its most critical input on A6: moved there when A6 is
+// free, swapped with what is there when that is less critical.  X_ORIG_PORT moves with the net, so the FASM's INIT is
+// the same logical function (fasm.cc evaluates the INIT through it).  Criticality: get_criticalities(), i.e. the
+// cycle-time criticality when NEXTPNR_ASYNC_GRAPH is set; an input below NEXTPNR_LUT_A6_MIN (default 0.05) stays.
+void Arch::assignCriticalA6()
+{
+    const char *e = getenv("NEXTPNR_LUT_A6");
+    if (e == nullptr || atoi(e) == 0)
+        return;
+    const char *em = getenv("NEXTPNR_LUT_A6_MIN");
+    float min_crit = em ? float(atof(em)) : 0.05f;
+    NetCriticalityMap crit;
+    get_criticalities(getCtx(), &crit);
+    auto crit_of = [&](CellInfo *ci, IdString port) -> float {
+        auto fnd = ci->ports.find(port);
+        if (fnd == ci->ports.end() || fnd->second.net == nullptr)
+            return -1;
+        NetInfo *ni = fnd->second.net;
+        auto fc = crit.find(ni->name);
+        if (fc == crit.end())
+            return 0;
+        for (size_t i = 0; i < ni->users.size(); i++)
+            if (ni->users.at(i).cell == ci && ni->users.at(i).port == port)
+                return i < fc->second.criticality.size() ? fc->second.criticality.at(i) : 0;
+        return 0;
+    };
+    IdString ports[6] = {id_A1, id_A2, id_A3, id_A4, id_A5, id_A6};
+    struct Move
+    {
+        CellInfo *ci;
+        IdString from;
+        bool swap;
+    };
+    std::vector<Move> moves;
+    int alone = 0;
+    for (auto &cp : cells) {
+        CellInfo *ci = cp.second.get();
+        if (ci->type != id_SLICE_LUTX || ci->bel == BelId() || ci->lutInfo.is_memory || ci->lutInfo.is_srl)
+            continue;
+        int z = locInfo(ci->bel).bel_data[ci->bel.index].z;
+        if ((z & 0xF) != BEL_6LUT)
+            continue;
+        auto *lts = tileStatus[ci->bel.tile].lts;
+        if (lts == nullptr || lts->cells[(z & ~0xF) | BEL_5LUT] != nullptr)
+            continue;
+        ++alone;
+        float best = min_crit;
+        int bi = -1;
+        for (int i = 0; i < 5; i++) {
+            float c = crit_of(ci, ports[i]);
+            NetInfo *ni = get_net_or_empty(ci, ports[i]);
+            if (ni == nullptr || ni->name == id("$PACKER_VCC_NET") || ni->name == id("$PACKER_GND_NET"))
+                continue;
+            if (c > best) {
+                best = c;
+                bi = i;
+            }
+        }
+        if (bi < 0)
+            continue;
+        NetInfo *n6 = get_net_or_empty(ci, id_A6);
+        if (n6 != nullptr && (n6->name == id("$PACKER_VCC_NET") || n6->name == id("$PACKER_GND_NET")))
+            continue;
+        if (n6 != nullptr && crit_of(ci, id_A6) >= best)
+            continue;
+        moves.push_back(Move{ci, ports[bi], n6 != nullptr});
+    }
+    int moved = 0, swapped = 0;
+    for (auto &m : moves) {
+        CellInfo *ci = m.ci;
+        IdString xa = id("X_ORIG_PORT_" + m.from.str(this)), x6 = id("X_ORIG_PORT_A6");
+        NetInfo *na = get_net_or_empty(ci, m.from), *n6 = get_net_or_empty(ci, id_A6);
+        bool has_xa = ci->attrs.count(xa), has_x6 = ci->attrs.count(x6);
+        Property pa = has_xa ? ci->attrs.at(xa) : Property(), p6 = has_x6 ? ci->attrs.at(x6) : Property();
+        disconnect_port(getCtx(), ci, m.from);
+        if (!ci->ports.count(id_A6)) {
+            ci->ports[id_A6].name = id_A6;
+            ci->ports[id_A6].type = PORT_IN;
+        }
+        disconnect_port(getCtx(), ci, id_A6);
+        connect_port(getCtx(), na, ci, id_A6);
+        ci->attrs.erase(xa);
+        ci->attrs.erase(x6);
+        if (has_xa)
+            ci->attrs[x6] = pa;
+        if (m.swap && n6 != nullptr) {
+            connect_port(getCtx(), n6, ci, m.from);
+            if (has_x6)
+                ci->attrs[xa] = p6;
+            ++swapped;
+        } else {
+            ++moved;
+        }
+    }
+    log_info("LUT A6: %d LUTs alone in their LUT6 slot; most critical input moved to A6 on %d, swapped with A6's on %d "
+             "(NEXTPNR_LUT_A6, crit > %.2f)\n", alone, moved, swapped, min_crit);
+}
+
 bool Arch::route()
 {
     assign_budget(getCtx(), true);
+    if (lutPinDelayOn())
+        setupLutPinWires();
+    assignCriticalA6();
     std::string router = str_or_default(settings, id("router"), defaultRouter);
     // Route dedicated clocks BEFORE the Vcc flood.  The packer ties BUFGCTRL
     // CE0/S0/S1/IGNORE to $PACKER_VCC_NET, and routeVcc()'s uphill BFS to reach
@@ -2555,7 +2703,9 @@ bool Arch::route()
         cfg.bb_margin_y = 4;
         cfg.backwards_max_iter = 200;
         cfg.perf_profile = true;
+        lut_pin_routing = !lut_pin_wire.empty(); // NEXTPNR_LUT_PIN_DELAY: the router's costs only
         router2(getCtx(), cfg);
+        lut_pin_routing = false;
         result = true;
     } else {
         log_error("Xilinx architecture does not support router '%s'\n", router.c_str());

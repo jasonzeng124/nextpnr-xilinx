@@ -25,6 +25,7 @@
 
 #include <boost/iostreams/device/mapped_file.hpp>
 
+#include <cstdlib>
 #include <iostream>
 
 NEXTPNR_NAMESPACE_BEGIN
@@ -1054,8 +1055,31 @@ struct Arch : BaseCtx
     {
         DelayInfo delay;
         delay.delay = 0;
+        if (lut_pin_routing) { // NEXTPNR_LUT_PIN_DELAY (see lutPinDelayOn), while router2 runs
+            static const delay_t site_pin_ps[6] = {516, 507, 344, 284, 112, 5};
+            int pin = -1;
+            if (wire.tile >= 0) {
+                auto &tbl = lut_pin_wire[chip_info->tile_insts[wire.tile].type];
+                if (wire.index < int(tbl.size()))
+                    pin = tbl[wire.index];
+            } else if (wire.index < int(lut_pin_node.size())) {
+                pin = lut_pin_node[wire.index];
+            }
+            if (pin >= 0)
+                delay.delay = site_pin_ps[pin];
+        }
         return delay;
     }
+    // the physical LUT input pin (0..5 = A1..A6) whose wire a wire is, or -1: per tile type and tile-local wire index,
+    // and per node for a pin wire that is nodal; empty unless NEXTPNR_LUT_PIN_DELAY (setupLutPinWires(), before routing)
+    std::vector<std::vector<int8_t>> lut_pin_wire;
+    std::vector<int8_t> lut_pin_node;
+    // true only while router2 runs: the pin delays steer the router, but the timing analysis after routing (the build's
+    // 83 MHz bench gate, the SDF) is computed as before -- with them in, a v14 bench route that met 83 MHz in nextpnr's
+    // own STA reads 76-79 MHz (nextpnr never counted site-pin delays; the gate was set on that STA)
+    bool lut_pin_routing = false;
+    void setupLutPinWires();
+    void assignCriticalA6();
 
     TileWireRange getTileWireRange(WireId wire) const
     {
@@ -1208,6 +1232,9 @@ struct Arch : BaseCtx
                 return true;
             const CellInfo *lut5 = lts->cells[(eight << 4) | BEL_5LUT];
             if (lut5 != nullptr && (lut5->lutInfo.is_memory || lut5->lutInfo.is_srl))
+                return true;
+            // NEXTPNR_LUT_PIN_DELAY: physical A6 (from == 5) feeds another logical pin only for a lone 6LUT
+            if (lut5 != nullptr && ((locInfo(pip).pip_data[pip.index].extra_data >> 4) & 0xF) == 5 && lutPinDelayOn())
                 return true;
         } else if (locInfo(pip).pip_data[pip.index].flags == PIP_LUT_ROUTETHRU) {
             int eight = (locInfo(pip).pip_data[pip.index].extra_data >> 8) & 0xF;
@@ -1391,6 +1418,26 @@ struct Arch : BaseCtx
             return chip_info->nodes[wire.index].intent;
         else
             return locInfo(wire).wire_data[wire.index].intent;
+    }
+
+    // asyncfpga3 npnr: NEXTPNR_LUT_PIN_DELAY=1 (default off: every delay and route as before).  A LUT's six inputs are
+    // not equal: prjxray-db gives each SLICE input pin its own site-pin delay (SLICEL, SLOW_MAX: A1 516, A2 507, A3 344,
+    // A4 284, A5 112, A6 5 ps -- the LUT is a mux tree and A6 drives its last stage; the LUT's own A_i -> O6 arcs are
+    // equal), which the judge (cells/gls/fid/xray_delay.py) and the silicon charge, but nextpnr charged none of it, so
+    // the router chose physical pins blind and no critical arc on the v14 routes entered on A6.  On, the site wire of
+    // physical pin A_i (the source of the LUT permutation pips, PIP_LUT_PERMUTATION) carries A_i's site-pin delay as
+    // its wire delay while router2 runs -- on the wire, not the permutation pip, because router2 never revisits a
+    // visited wire and so takes the first permutation pip that reaches the sink; charged on the pin's own wire, the
+    // cheaper pin is popped first.  The chipdb has no permutation pip FROM physical A6, so A6 is reached only by logical
+    // A6 (I5): NEXTPNR_LUT_A6 (assignCriticalA6) puts a LUT's most critical input there before routing.  And physical A6 is closed to a site whose 5LUT is used (a 5LUT cannot see A6, and a fractured LUT6_2
+    // needs A6 = 1: its VCC tie is routed after the signals, so a cheap A6 would otherwise be taken by a signal).
+    static bool lutPinDelayOn()
+    {
+        static const bool on = [] {
+            const char *p = getenv("NEXTPNR_LUT_PIN_DELAY");
+            return p != nullptr && atoi(p) != 0;
+        }();
+        return on;
     }
 
     DelayInfo getPipDelay(PipId pip) const
