@@ -69,6 +69,9 @@ struct AState
     std::vector<AArc> arcs;
     int mapped = 0;
     double scale = 0.15, data_k = 0, dpath_k = 0;
+    // NEXTPNR_ASYNC_DPATH_ALL=c: every unit with a delay line gets at least criticality c for DPATH (with a template:
+    // the units off the critical cycles too; without one, the only source of criticality: template-free DPATH)
+    double dpath_all = 0;
     bool keep_sta = false;
     int calls = 0;
     // results of the last evaluation
@@ -105,6 +108,16 @@ bool is_kernel(const IdString &name, const Context *ctx)
     return s.compare(0, 14, "bridge_i.udut.") == 0;
 }
 
+// template-free DPATH: NEXTPNR_ASYNC_DPATH > 0 and NEXTPNR_ASYNC_DPATH_ALL > 0 with no NEXTPNR_ASYNC_GRAPH
+bool tf_on()
+{
+    static const bool on = [] {
+        const char *f = getenv("NEXTPNR_ASYNC_GRAPH");
+        return (f == nullptr || !*f) && env_d("NEXTPNR_ASYNC_DPATH", 0) > 0 && env_d("NEXTPNR_ASYNC_DPATH_ALL", 0) > 0;
+    }();
+    return on;
+}
+
 bool load(Context *ctx)
 {
     if (S.tried)
@@ -117,6 +130,7 @@ bool load(Context *ctx)
     S.scale = env_d("NEXTPNR_ASYNC_SCALE", 0.15);
     S.data_k = env_d("NEXTPNR_ASYNC_DATA", 0);
     S.dpath_k = env_d("NEXTPNR_ASYNC_DPATH", 0);
+    S.dpath_all = env_d("NEXTPNR_ASYNC_DPATH_ALL", 0);
     S.keep_sta = env_d("NEXTPNR_ASYNC_KEEP_STA", 0) != 0;
     std::ifstream in(f);
     if (!in)
@@ -360,6 +374,71 @@ namespace {
 // or out of the cone gets k * uc * max(0, 1 - slack / (0.25 D)), its slack measured against D: the inputs on the path
 // that sets the line's length become critical, so the placer keeps them short and NEXTPNR_LUT_A6 / the pin delays
 // give them the fast LUT pins.  Returns the number of connections it raised.
+// Template-free DPATH's data cells (computed once): the kernel's combinational cells reached forward from a data
+// source -- a latch (.lat.), a RAM or DSP output, or anything outside the kernel -- without crossing a delay-line
+// element, a latch or a state node (a cell whose output feeds one of its own inputs: C nodes, arbiters).  What is not
+// reached is handshake (joins, forks, C nodes take only requests).  A steer's or a mux's select gate is reached: its
+// select is a data path, the one rule E sizes.
+const std::unordered_set<IdString> &data_closure(Context *ctx)
+{
+    static std::unordered_set<IdString> dc;
+    static bool done = false;
+    if (done)
+        return dc;
+    done = true;
+    auto is_state = [&](const CellInfo *c) {
+        for (auto &pp : c->ports)
+            if (pp.second.type == PORT_OUT && pp.second.net != nullptr)
+                for (auto &u : pp.second.net->users)
+                    if (u.cell == c)
+                        return true;
+        return false;
+    };
+    auto walkable = [&](const CellInfo *c) {
+        if (c == nullptr || !is_kernel(c->name, ctx))
+            return false;
+        const std::string &cn = c->name.str(ctx);
+        return cn.find(".chain.g[") == std::string::npos && cn.find(".lat.") == std::string::npos && !is_state(c);
+    };
+    auto is_source = [&](const CellInfo *d) {
+        if (d == nullptr)
+            return false;
+        if (!is_kernel(d->name, ctx))
+            return true;
+        const std::string &cn = d->name.str(ctx);
+        if (cn.find(".lat.") != std::string::npos)
+            return true;
+        const std::string ty = d->type.str(ctx);
+        return ty.find("RAMB") != std::string::npos || ty.find("DSP") != std::string::npos;
+    };
+    const IdString gnd = ctx->id("$PACKER_GND_NET"), vcc = ctx->id("$PACKER_VCC_NET");
+    std::vector<const CellInfo *> q;
+    for (auto &cp : ctx->cells) {
+        const CellInfo *c = cp.second.get();
+        if (!walkable(c))
+            continue;
+        for (auto &pp : c->ports)
+            if (pp.second.type == PORT_IN && pp.second.net != nullptr && pp.second.net->name != gnd &&
+                pp.second.net->name != vcc && is_source(pp.second.net->driver.cell)) {
+                if (dc.insert(c->name).second)
+                    q.push_back(c);
+                break;
+            }
+    }
+    while (!q.empty()) {
+        const CellInfo *c = q.back();
+        q.pop_back();
+        for (auto &pp : c->ports) {
+            if (pp.second.type != PORT_OUT || pp.second.net == nullptr)
+                continue;
+            for (auto &u : pp.second.net->users)
+                if (walkable(u.cell) && dc.insert(u.cell->name).second)
+                    q.push_back(u.cell);
+        }
+    }
+    return dc;
+}
+
 int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unordered_map<std::string, float> &unit_crit)
 {
     static std::unordered_set<IdString> hs; // handshake cells: the graph's sink cells and its nets' drivers
@@ -370,6 +449,8 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
                 hs.insert(a.ni->driver.cell->name);
         }
     }
+    // without a template, the data closure decides instead
+    const std::unordered_set<IdString> *dcl = S.ok ? nullptr : &data_closure(ctx);
     // the cones: cell -> unit index; unit -> its line's criticality
     std::unordered_map<const CellInfo *, int> unit_of;
     std::vector<float> uc;
@@ -378,7 +459,7 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
         const CellInfo *ci = cp.second.get();
         const std::string &cn = ci->name.str(ctx);
         if (cn.compare(0, 14, "bridge_i.udut.") != 0 || cn.find(".chain.g[") != std::string::npos ||
-            cn.find(".lat.") != std::string::npos || hs.count(ci->name))
+            cn.find(".lat.") != std::string::npos || (dcl == nullptr ? hs.count(ci->name) > 0 : !dcl->count(ci->name)))
             continue;
         std::string u = cn.substr(0, cn.find('.', 14));
         auto it = unit_crit.find(u);
@@ -577,12 +658,67 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
     return nset;
 }
 
+// the units (first-level kernel instances) that own a delay line
+const std::vector<std::string> &line_units(Context *ctx)
+{
+    static std::vector<std::string> v;
+    static bool done = false;
+    if (done)
+        return v;
+    done = true;
+    std::unordered_set<std::string> seen;
+    for (auto &cp : ctx->cells) {
+        const std::string &cn = cp.second->name.str(ctx);
+        if (cn.compare(0, 14, "bridge_i.udut.") != 0 || cn.find(".chain.g[") == std::string::npos)
+            continue;
+        std::string u = cn.substr(0, cn.find('.', 14));
+        if (seen.insert(u).second)
+            v.push_back(u);
+    }
+    return v;
+}
+
+// template-free DPATH (NEXTPNR_ASYNC_DPATH=k NEXTPNR_ASYNC_DPATH_ALL=c, no NEXTPNR_ASYNC_GRAPH): with no event graph
+// there is no cycle to say which lines matter, so every line's data cone is timed and the connections on the path
+// that sets its length get k x c x the slack term.  In the flow a line is sized to its data, so this is the period's
+// (or a call's latency's) share that the data sets, on kernels the event graph cannot time (no steady state).
+bool tf_criticalities(Context *ctx, NetCriticalityMap *net_crit)
+{
+    static int calls = 0;
+    calls++;
+    if (S.dpath_k <= 0) {
+        S.dpath_k = env_d("NEXTPNR_ASYNC_DPATH", 0);
+        S.dpath_all = env_d("NEXTPNR_ASYNC_DPATH_ALL", 0);
+        S.keep_sta = env_d("NEXTPNR_ASYNC_KEEP_STA", 0) != 0;
+    }
+    if (!S.keep_sta) {
+        for (auto &n : ctx->nets) {
+            NetInfo *ni = n.second.get();
+            if (ni->driver.cell == nullptr || !is_kernel(ni->driver.cell->name, ctx))
+                continue;
+            auto &nc = (*net_crit)[n.first];
+            nc.criticality.assign(ni->users.size(), 0.0f);
+            if (nc.slack.size() != ni->users.size())
+                nc.slack.assign(ni->users.size(), 0);
+        }
+    }
+    std::unordered_map<std::string, float> unit_crit;
+    for (auto &u : line_units(ctx))
+        unit_crit[u] = float(S.dpath_all);
+    int pset = data_path_crit(ctx, net_crit, unit_crit);
+    if (calls <= 3 || (calls % 10) == 0)
+        log_info("async-dpath: template-free: call %d: %d units with a delay line, data closure %d cells, %d "
+                 "data-path connections at %.2f x %.2f\n",
+                 calls, int(unit_crit.size()), int(data_closure(ctx).size()), pset, S.dpath_k, S.dpath_all);
+    return true;
+}
+
 } // namespace
 
 bool async_timing_requested()
 {
     const char *f = getenv("NEXTPNR_ASYNC_GRAPH");
-    return f != nullptr && *f;
+    return (f != nullptr && *f) || tf_on();
 }
 
 double async_wire_estimate(const Context *ctx, const NetInfo *ni, const PortRef &usr, double band)
@@ -628,7 +764,7 @@ double async_period(Context *ctx, const char *stage)
 bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit)
 {
     if (!load(ctx))
-        return false;
+        return tf_on() ? tf_criticalities(ctx, net_crit) : false;
     evaluate(ctx);
     S.calls++;
     // kernel nets: the graph's criticality replaces the analyser's (it cut every ring)
@@ -706,6 +842,9 @@ bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit)
             }
         }
     }
+    if (S.dpath_k > 0 && S.dpath_all > 0)
+        for (auto &u : line_units(ctx))
+            unit_crit[u] = std::max(unit_crit[u], float(S.dpath_all));
     int pset = 0;
     if (S.dpath_k > 0 && !unit_crit.empty())
         pset = data_path_crit(ctx, net_crit, unit_crit);
