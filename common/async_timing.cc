@@ -524,17 +524,68 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
     // (cells left with indegree > 0 sit on a combinational loop inside a cone: they keep arrival 0 / depth 0)
     auto wire = [&](const NetInfo *ni, size_t i) { return net_wire(ctx, ni, i, 0.288, 300); };
     std::unordered_map<const NetInfo *, double> arr; // arrival at a cone cell's output net (from the cone's inputs)
-    auto src_arr = [&](const NetInfo *ni, int u) -> double {
-        if (ni->driver.cell == nullptr || !in_cone(ni->driver.cell, u))
-            return 0;
-        auto it = arr.find(ni);
-        return it == arr.end() ? 0 : it->second;
-    };
     auto user_index = [&](const NetInfo *ni, const CellInfo *c, IdString port) -> int {
         for (size_t i = 0; i < ni->users.size(); i++)
             if (ni->users.at(i).cell == c && ni->users.at(i).port == port)
                 return int(i);
         return -1;
+    };
+    // NEXTPNR_ASYNC_DPATH_EN=1: a latch's enable is part of the data path the rule measures (rule A / A' launch at the
+    // upstream link's C node: C node -> the latch's enable -> en->q -> the operator), so a cone input from a latch
+    // starts at the enable's arrival, and the enable connection takes the path's criticality.  The enable is the
+    // latch's input driven by a C node (a cell named *.ctl.u.u).
+    struct LatchEn
+    {
+        NetInfo *net = nullptr;
+        size_t idx = 0;
+        IdString port;
+    };
+    static const bool en_on = env_d("NEXTPNR_ASYNC_DPATH_EN", 0) > 0;
+    std::unordered_map<const CellInfo *, LatchEn> latch_en;
+    if (en_on) {
+        for (auto &cp : ctx->cells) {
+            const CellInfo *c = cp.second.get();
+            const std::string &cn = c->name.str(ctx);
+            if (cn.compare(0, 14, "bridge_i.udut.") != 0 || cn.find(".lat.") == std::string::npos)
+                continue;
+            for (auto &pp : c->ports) {
+                NetInfo *n = pp.second.net;
+                if (pp.second.type != PORT_IN || n == nullptr || n->driver.cell == nullptr)
+                    continue;
+                const std::string &dn = n->driver.cell->name.str(ctx);
+                static const std::string ctl = ".ctl.u.u";
+                if (dn.size() < ctl.size() || dn.compare(dn.size() - ctl.size(), ctl.size(), ctl) != 0)
+                    continue;
+                int i = user_index(n, c, pp.first);
+                if (i >= 0)
+                    latch_en[c] = LatchEn{n, size_t(i), pp.first};
+                break;
+            }
+        }
+    }
+    static bool en_logged = false;
+    if (en_on && !en_logged) {
+        en_logged = true;
+        int nl = 0;
+        for (auto &cp : ctx->cells)
+            nl += cp.second->name.str(ctx).find(".lat.") != std::string::npos && is_kernel(cp.second->name, ctx);
+        log_info("async-dpath: latch enables in the data paths: %d of %d kernel latch cells have a C-node enable\n",
+                 int(latch_en.size()), nl);
+    }
+    auto en_arr = [&](const CellInfo *l, IdString out_port) -> double {
+        auto it = latch_en.find(l);
+        if (it == latch_en.end())
+            return 0;
+        double cd = cell_d(l, it->second.port, out_port);
+        return net_wire(ctx, it->second.net, it->second.idx, 0.288, 300) + std::max(0.0, cd);
+    };
+    auto src_arr = [&](const NetInfo *ni, int u) -> double {
+        if (ni->driver.cell == nullptr)
+            return 0;
+        if (!in_cone(ni->driver.cell, u))
+            return en_on ? en_arr(ni->driver.cell, ni->driver.port) : 0;
+        auto it = arr.find(ni);
+        return it == arr.end() ? 0 : it->second;
     };
     for (const CellInfo *c : order) {
         int u = unit_of.at(c);
@@ -623,6 +674,11 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
             double path = src_arr(ni, u) + wire(ni, i) + (su == u ? tail(sc, ni->users.at(i).port, u) : 0);
             conns.push_back(Conn{ni, i, u, path});
             D[u] = std::max(D[u], path);
+            if (en_on && su == u && dc != nullptr && du != u) {
+                auto le = latch_en.find(dc);
+                if (le != latch_en.end())
+                    conns.push_back(Conn{le->second.net, le->second.idx, u, path});
+            }
         }
     }
     static int dbg_calls = 0;
