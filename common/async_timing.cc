@@ -375,7 +375,7 @@ namespace {
 // that sets the line's length become critical, so the placer keeps them short and NEXTPNR_LUT_A6 / the pin delays
 // give them the fast LUT pins.  Returns the number of connections it raised.
 // Template-free DPATH's data cells (computed once): the kernel's combinational cells reached forward from a data
-// source -- a latch (.lat.), a RAM or DSP output, or anything outside the kernel -- without crossing a delay-line
+// source -- a latch (.lat.), a RAM or DSP output -- without crossing a delay-line
 // element, a latch or a state node (a cell whose output feeds one of its own inputs: C nodes, arbiters).  What is not
 // reached is handshake (joins, forks, C nodes take only requests).  A steer's or a mux's select gate is reached: its
 // select is a data path, the one rule E sizes.
@@ -401,10 +401,9 @@ const std::unordered_set<IdString> &data_closure(Context *ctx)
         return cn.find(".chain.g[") == std::string::npos && cn.find(".lat.") == std::string::npos && !is_state(c);
     };
     auto is_source = [&](const CellInfo *d) {
-        if (d == nullptr)
+        // not the harness: its requests (start, end) enter the kernel's merges and arbiters, which are handshake
+        if (d == nullptr || !is_kernel(d->name, ctx))
             return false;
-        if (!is_kernel(d->name, ctx))
-            return true;
         const std::string &cn = d->name.str(ctx);
         if (cn.find(".lat.") != std::string::npos)
             return true;
@@ -436,6 +435,15 @@ const std::unordered_set<IdString> &data_closure(Context *ctx)
                     q.push_back(u.cell);
         }
     }
+    if (const char *e = getenv("NEXTPNR_ASYNC_DPATH_LOG"))
+        if (atoi(e) >= 2) {
+            std::vector<std::string> v;
+            for (auto &n : dc)
+                v.push_back(n.str(ctx));
+            std::sort(v.begin(), v.end());
+            for (auto &n : v)
+                log_info("async-dpath: data cell %s\n", n.c_str() + 14);
+        }
     return dc;
 }
 
