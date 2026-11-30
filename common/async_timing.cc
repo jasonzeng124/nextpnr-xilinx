@@ -73,6 +73,17 @@ struct AState
     // the units off the critical cycles too; without one, the only source of criticality: template-free DPATH)
     double dpath_all = 0;
     bool keep_sta = false;
+    // NEXTPNR_ASYNC_RDISC=x (< 1; needs the template's E / C lines): a rising arc into, out of or inside a delay line of
+    // at least NEXTPNR_ASYNC_RDISC_MIN (3) elements gets x times its cycle criticality on its connection.  The flow
+    // sizes every line so its whole request path covers its data, so a shorter rising hop on a line's path only buys
+    // the line more elements; the placement effort is worth more on what the flow keeps (control arcs, falling edges,
+    // and through DPATH the data paths).  DPATH's line criticality stays the arcs' own.  A line of 1-2 elements is at
+    // (or near) its floor and keeps its arcs' criticality.
+    double rdisc = 1;
+    int rdisc_min = 3;
+    std::vector<char> edge;               // per node: 'R', 'F' or '-' (E lines)
+    std::vector<std::string> cellname;    // per node: the cell that drives its net (C lines)
+    std::vector<char> absorbed;           // per arc
     int calls = 0;
     // results of the last evaluation
     std::vector<double> w, crit;
@@ -132,6 +143,8 @@ bool load(Context *ctx)
     S.dpath_k = env_d("NEXTPNR_ASYNC_DPATH", 0);
     S.dpath_all = env_d("NEXTPNR_ASYNC_DPATH_ALL", 0);
     S.keep_sta = env_d("NEXTPNR_ASYNC_KEEP_STA", 0) != 0;
+    S.rdisc = env_d("NEXTPNR_ASYNC_RDISC", 1);
+    S.rdisc_min = int(env_d("NEXTPNR_ASYNC_RDISC_MIN", 3));
     std::ifstream in(f);
     if (!in)
         log_error("async-timing: NEXTPNR_ASYNC_GRAPH %s: cannot open\n", f);
@@ -144,11 +157,21 @@ bool load(Context *ctx)
             S.P0 = atof(fl[1].c_str());
             S.n = atoi(fl[2].c_str());
             S.names.assign(S.n, {});
+            S.edge.assign(S.n, '-');
+            S.cellname.assign(S.n, "");
         } else if (fl[0] == "N" && fl.size() >= 3) {
             int id = atoi(fl[1].c_str());
             if (id < 0 || id >= S.n)
                 log_error("async-timing: node id %d out of range\n", id);
             S.names[id].assign(fl.begin() + 2, fl.end());
+        } else if (fl[0] == "C" && fl.size() >= 3) {
+            int id = atoi(fl[1].c_str());
+            if (id >= 0 && id < S.n)
+                S.cellname[id] = fl[2];
+        } else if (fl[0] == "E" && fl.size() >= 3) {
+            int id = atoi(fl[1].c_str());
+            if (id >= 0 && id < S.n && !fl[2].empty())
+                S.edge[id] = fl[2][0];
         } else if (fl[0] == "A" && fl.size() >= 8) {
             AArc a;
             a.u = atoi(fl[1].c_str());
@@ -187,6 +210,42 @@ bool load(Context *ctx)
             a.ni = ni;
             S.mapped++;
         }
+    }
+    S.absorbed.assign(S.arcs.size(), 0);
+    if (S.rdisc < 1) {
+        // the delay line a cell belongs to ("X.chain.g[i].u" -> X), and each line's element count in this netlist
+        auto line_of = [](const std::string &cn) -> std::string {
+            size_t p = cn.find(".chain.g[");
+            return p == std::string::npos ? std::string() : cn.substr(0, p);
+        };
+        std::unordered_map<std::string, int> nel;
+        for (auto &c : ctx->cells) {
+            std::string x = line_of(c.first.str(ctx));
+            if (!x.empty())
+                nel[x]++;
+        }
+        int na = 0, nr = 0, nfloor = 0;
+        for (size_t e = 0; e < S.arcs.size(); e++) {
+            auto &a = S.arcs[e];
+            if (S.edge[a.v] != 'R')
+                continue;
+            nr++;
+            std::string x = line_of(a.sink.str(ctx));
+            if (x.empty())
+                x = line_of(S.cellname[a.u]);
+            if (x.empty())
+                continue;
+            auto it = nel.find(x);
+            if (it == nel.end() || it->second < S.rdisc_min) {
+                nfloor++;
+                continue;
+            }
+            S.absorbed[e] = 1;
+            na++;
+        }
+        log_info("async-timing: NEXTPNR_ASYNC_RDISC %.2f: %d of %d rising arcs into / out of / inside a delay line of >= "
+                 "%d elements get x%.2f on their connections (%d on shorter lines keep theirs); %d lines in the netlist\n",
+                 S.rdisc, na, nr, S.rdisc_min, S.rdisc, nfloor, int(nel.size()));
     }
     log_info("async-timing: template %s: P %.0f ps, %d nodes, %d arcs, %d mapped to (net, sink cell) connections; "
              "window %.2f P%s%s%s\n",
@@ -1003,9 +1062,10 @@ bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit)
         if (nc.slack.size() != a.ni->users.size())
             nc.slack.resize(a.ni->users.size(), 0);
         float c = float(S.crit[e]);
+        float cc = S.absorbed[e] ? c * float(S.rdisc) : c;
         for (size_t u : a.users) {
-            if (c > nc.criticality.at(u)) {
-                nc.criticality.at(u) = c;
+            if (cc > nc.criticality.at(u)) {
+                nc.criticality.at(u) = cc;
                 set++;
             }
         }
