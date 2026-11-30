@@ -339,6 +339,14 @@ class SAPlacer
 
         int n_no_progress = 0;
         temp = refine ? 1e-7 : cfg.startTemp;
+        // asyncfpga3 npnr: NEXTPNR_REFINE_TEMP=t anneals the refinement after HeAP from temperature t instead of running it
+        // greedily at 1e-7 (legalisation leaves HeAP's critical structures stretched; a short anneal can pull them back)
+        if (refine)
+            if (const char *e = getenv("NEXTPNR_REFINE_TEMP"))
+                if (atof(e) > 0) {
+                    temp = atof(e);
+                    log_info("SA refinement annealed from temperature %g (NEXTPNR_REFINE_TEMP)\n", temp);
+                }
 
         // Main simulated annealing loop
         for (int iter = 1;; iter++) {

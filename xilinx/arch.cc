@@ -872,6 +872,10 @@ bool Arch::getBudgetOverride(const NetInfo *net_info, const PortRef &sink, delay
 bool Arch::place()
 {
     std::string placer = str_or_default(settings, id("placer"), defaultPlacer);
+    // asyncfpga3 npnr: NEXTPNR_PLACER=heap|sa overrides the command line's placer (the flow's command line is fixed)
+    if (const char *e = getenv("NEXTPNR_PLACER"))
+        if (*e)
+            placer = e;
 
     if (placer == "heap") {
         PlacerHeapCfg cfg(getCtx());
