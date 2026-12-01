@@ -916,42 +916,6 @@ const std::vector<std::string> &line_units(Context *ctx)
     return v;
 }
 
-// NEXTPNR_ASYNC_CLK_GUARD=g (ns; default 0: off): every connection between two cells outside the kernel (the clocked
-// bench harness) with less than g ns of slack at the analyser's latest pass gets criticality 1.  The analyser's
-// criticality is relative to its clock domain's worst path (1 - (slack - worst) / dmax), so only the harness's worst
-// path is at 1 and its next ones sit near 0.9, below the 0.95 that ASYNC_CTRL gives every kernel handshake connection
-// and the up to 1 that DPATH gives the data paths; the router then hands the harness's near-critical arcs the slower
-// wires and the bench clock misses 83 MHz on ~1 in 30 builds (flow v16, research FOR-NPNR 2026-12-01 19:25).  With an
-// absolute guard the harness ranks first only while it is near the target and costs the kernel nothing otherwise.
-int clk_guard(Context *ctx, NetCriticalityMap *net_crit)
-{
-    static const double g = env_d("NEXTPNR_ASYNC_CLK_GUARD", 0);
-    if (g <= 0)
-        return 0;
-    int n = 0;
-    for (auto &n_ : ctx->nets) {
-        NetInfo *ni = n_.second.get();
-        if (ni->driver.cell == nullptr || is_kernel(ni->driver.cell->name, ctx))
-            continue;
-        auto f = net_crit->find(n_.first);
-        if (f == net_crit->end() || f->second.slack.size() != ni->users.size())
-            continue;
-        auto &nc = f->second;
-        if (nc.criticality.size() != ni->users.size())
-            nc.criticality.resize(ni->users.size(), 0.0f);
-        for (size_t i = 0; i < ni->users.size(); i++) {
-            const CellInfo *u = ni->users[i].cell;
-            if (u == nullptr || is_kernel(u->name, ctx) || nc.slack[i] == std::numeric_limits<delay_t>::max())
-                continue;
-            if (ctx->getDelayNS(nc.slack[i]) < g && nc.criticality[i] < 1.0f) {
-                nc.criticality[i] = 1.0f;
-                n++;
-            }
-        }
-    }
-    return n;
-}
-
 // template-free DPATH (NEXTPNR_ASYNC_DPATH=k NEXTPNR_ASYNC_DPATH_ALL=c, no NEXTPNR_ASYNC_GRAPH): with no event graph
 // there is no cycle to say which lines matter, so every line's data cone is timed and the connections on the path
 // that sets its length get k x c x the slack term.  In the flow a line is sized to its data, so this is the period's
@@ -1017,9 +981,6 @@ bool tf_criticalities(Context *ctx, NetCriticalityMap *net_crit)
                  "data-path connections at %.2f x %.2f, %d handshake connections at %.2f\n",
                  calls, int(unit_crit.size()), int(data_closure(ctx).size()), pset, S.dpath_k, S.dpath_all, nctrl,
                  ctrl_c);
-    int ng = clk_guard(ctx, net_crit);
-    if (ng > 0 && (calls <= 3 || (calls % 10) == 0))
-        log_info("async-timing: clock guard: %d harness connections within the guard set to criticality 1\n", ng);
     return true;
 }
 
@@ -1418,9 +1379,6 @@ bool async_criticalities(Context *ctx, NetCriticalityMap *net_crit)
                  S.data_k > 0 ? stringf(", %d data connections", dset).c_str() : "",
                  S.dpath_k > 0 ? stringf(", %d data-path connections", pset).c_str() : "");
     }
-    int ng = clk_guard(ctx, net_crit);
-    if (ng > 0 && (S.calls <= 3 || (S.calls % 10) == 0))
-        log_info("async-timing: clock guard: %d harness connections within the guard set to criticality 1\n", ng);
     return true;
 }
 
