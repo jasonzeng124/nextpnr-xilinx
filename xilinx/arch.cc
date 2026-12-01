@@ -2809,6 +2809,20 @@ bool Arch::route()
     if (router == "router2")
         timing_analysis(getCtx(), true /* slack_histogram */, true /* print_fmax */, true /* print_path */,
                         false /* warn_on_failure */);
+    // NEXTPNR_LUT_PIN_STA=1 (default off; report only, the route is unchanged): a second final timing analysis in which
+    // every LUT input pin's site wire carries its prjxray site-pin delay (A1 516 .. A6 5 ps, as NEXTPNR_LUT_PIN_DELAY
+    // charges the router), so the clocks' Fmax counts what the judge's SDF and the silicon charge.  nextpnr's own STA
+    // charges no pin: a route made with the pin delays (which spends wire to reach A5 / A6) reports slower than it is,
+    // and one made without them faster.  Its "Max frequency" lines come last.
+    if (router == "router2" && [] { const char *e = getenv("NEXTPNR_LUT_PIN_STA"); return e != nullptr && atoi(e) != 0; }()) {
+        if (lut_pin_wire.empty())
+            setupLutPinWires();
+        log_info("LUT pin STA: the routed design again, with each LUT input pin's site-pin delay\n");
+        lut_pin_routing = true;
+        timing_analysis(getCtx(), false /* slack_histogram */, true /* print_fmax */, true /* print_path */,
+                        false /* warn_on_failure */);
+        lut_pin_routing = false;
+    }
     async_period(getCtx(), "after routing");
     direct_report(getCtx());
     // NEXTPNR_ASYNC_DPATH_LOG=3: one more criticality pass on the routed delays, so DPATH logs each unit's longest data
