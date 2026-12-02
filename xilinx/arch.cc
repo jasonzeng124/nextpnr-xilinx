@@ -2806,20 +2806,22 @@ bool Arch::route()
     // placer1's refinement pass) presented as the result.  Analyse the
     // actually-routed design: real net delays, per-clock Fmax, and the
     // critical path breakdown.
-    if (router == "router2")
+    // The final timing analysis charges every LUT input pin's site-pin delay (asyncfpga3 npnr, 2026-12-02, the owner:
+    // "just fix the report"): each physical pin's site wire carries its prjxray site-pin delay (A1 516 .. A6 5 ps, as
+    // NEXTPNR_LUT_PIN_DELAY charges the router), which the judge's SDF and the silicon charge; the stock report
+    // charged none, so a pin-blind route reported faster than it is and a pin-aware one slower (437 flow v15 / v16
+    // routes: pin-blind 104.5 / 96.4 MHz median bench clock, pin-inclusive 79.8 / 90.1).  Only this report: the
+    // route, the SDF and every later delay are as before.  NEXTPNR_LUT_PIN_STA=0: the old pin-blind report.
+    if (router == "router2") {
+        const char *e = getenv("NEXTPNR_LUT_PIN_STA");
+        const bool pins = e == nullptr || atoi(e) != 0;
+        if (pins) {
+            if (lut_pin_wire.empty())
+                setupLutPinWires();
+            log_info("Final timing analysis: each LUT input pin's site-pin delay charged (NEXTPNR_LUT_PIN_STA=0: not)\n");
+            lut_pin_routing = true;
+        }
         timing_analysis(getCtx(), true /* slack_histogram */, true /* print_fmax */, true /* print_path */,
-                        false /* warn_on_failure */);
-    // NEXTPNR_LUT_PIN_STA=1 (default off; report only, the route is unchanged): a second final timing analysis in which
-    // every LUT input pin's site wire carries its prjxray site-pin delay (A1 516 .. A6 5 ps, as NEXTPNR_LUT_PIN_DELAY
-    // charges the router), so the clocks' Fmax counts what the judge's SDF and the silicon charge.  nextpnr's own STA
-    // charges no pin: a route made with the pin delays (which spends wire to reach A5 / A6) reports slower than it is,
-    // and one made without them faster.  Its "Max frequency" lines come last.
-    if (router == "router2" && [] { const char *e = getenv("NEXTPNR_LUT_PIN_STA"); return e != nullptr && atoi(e) != 0; }()) {
-        if (lut_pin_wire.empty())
-            setupLutPinWires();
-        log_info("LUT pin STA: the routed design again, with each LUT input pin's site-pin delay\n");
-        lut_pin_routing = true;
-        timing_analysis(getCtx(), false /* slack_histogram */, true /* print_fmax */, true /* print_path */,
                         false /* warn_on_failure */);
         lut_pin_routing = false;
     }
