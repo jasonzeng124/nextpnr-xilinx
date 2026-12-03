@@ -272,6 +272,21 @@ static bool resize_line(Arch *arch, Chain &ch, LineState &ls, int m, std::set<Id
                 disconnect_port(ctx, c, pn.first);
             if (c->bel != BelId())
                 ctx->unbindBel(c->bel);
+            // a cluster the element heads (the packer pairs a LUT with the flip-flop it drives) or belongs to: after
+            // routing the placement stays, so the links just go
+            for (CellInfo *chld : c->constr_children) {
+                chld->constr_parent = nullptr;
+                chld->constr_x = chld->UNCONSTR;
+                chld->constr_y = chld->UNCONSTR;
+                chld->constr_z = chld->UNCONSTR;
+                chld->constr_abs_z = false;
+            }
+            c->constr_children.clear();
+            if (c->constr_parent != nullptr) {
+                auto &v = c->constr_parent->constr_children;
+                v.erase(std::remove(v.begin(), v.end(), c), v.end());
+                c->constr_parent = nullptr;
+            }
             IdString cname = c->name;
             ctx->cells.erase(cname);
             for (auto &pn : conn) {
