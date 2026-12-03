@@ -2563,11 +2563,8 @@ void Arch::setupLutPinWires()
 // cycle-time criticality when NEXTPNR_ASYNC_GRAPH is set; an input below NEXTPNR_LUT_A6_MIN (default 0.05) stays.
 void Arch::assignCriticalA6()
 {
-    const char *e = getenv("NEXTPNR_LUT_A6");
-    if (e == nullptr || atoi(e) == 0)
-        return;
-    const char *em = getenv("NEXTPNR_LUT_A6_MIN");
-    float min_crit = em ? float(atof(em)) : 0.05f;
+    // adopted with flow v16 (was NEXTPNR_LUT_A6=1); always on since a17
+    const float min_crit = 0.05f;
     NetCriticalityMap crit;
     get_criticalities(getCtx(), &crit);
     auto crit_of = [&](CellInfo *ci, IdString port) -> float {

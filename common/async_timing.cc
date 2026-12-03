@@ -119,12 +119,14 @@ bool is_kernel(const IdString &name, const Context *ctx)
     return s.compare(0, 14, "bridge_i.udut.") == 0;
 }
 
-// template-free DPATH: NEXTPNR_ASYNC_DPATH > 0 and NEXTPNR_ASYNC_DPATH_ALL > 0 with no NEXTPNR_ASYNC_GRAPH
+// template-free DPATH: always, unless NEXTPNR_ASYNC_GRAPH names a template (adopted with flow v16 as
+// NEXTPNR_ASYNC_DPATH=1 NEXTPNR_ASYNC_DPATH_ALL=1; constants since a17: k = 1, all lines)
+const double kDpathK = 1, kDpathAll = 1, kCtrlC = 0.95;
 bool tf_on()
 {
     static const bool on = [] {
         const char *f = getenv("NEXTPNR_ASYNC_GRAPH");
-        return (f == nullptr || !*f) && env_d("NEXTPNR_ASYNC_DPATH", 0) > 0 && env_d("NEXTPNR_ASYNC_DPATH_ALL", 0) > 0;
+        return f == nullptr || !*f;
     }();
     return on;
 }
@@ -140,8 +142,8 @@ bool load(Context *ctx)
     S.file = f;
     S.scale = env_d("NEXTPNR_ASYNC_SCALE", 0.15);
     S.data_k = env_d("NEXTPNR_ASYNC_DATA", 0);
-    S.dpath_k = env_d("NEXTPNR_ASYNC_DPATH", 0);
-    S.dpath_all = env_d("NEXTPNR_ASYNC_DPATH_ALL", 0);
+    S.dpath_k = kDpathK;
+    S.dpath_all = kDpathAll;
     S.keep_sta = env_d("NEXTPNR_ASYNC_KEEP_STA", 0) != 0;
     S.rdisc = env_d("NEXTPNR_ASYNC_RDISC", 1);
     S.rdisc_min = int(env_d("NEXTPNR_ASYNC_RDISC_MIN", 3));
@@ -925,8 +927,8 @@ bool tf_criticalities(Context *ctx, NetCriticalityMap *net_crit)
     static int calls = 0;
     calls++;
     if (S.dpath_k <= 0) {
-        S.dpath_k = env_d("NEXTPNR_ASYNC_DPATH", 0);
-        S.dpath_all = env_d("NEXTPNR_ASYNC_DPATH_ALL", 0);
+        S.dpath_k = kDpathK;
+        S.dpath_all = kDpathAll;
         S.keep_sta = env_d("NEXTPNR_ASYNC_KEEP_STA", 0) != 0;
     }
     if (!S.keep_sta) {
@@ -940,12 +942,12 @@ bool tf_criticalities(Context *ctx, NetCriticalityMap *net_crit)
                 nc.slack.assign(ni->users.size(), 0);
         }
     }
-    // NEXTPNR_ASYNC_CTRL=c: every handshake connection (a kernel net whose driver is not data: not in the data
+    // c = 0.95 (adopted with flow v16 as NEXTPNR_ASYNC_CTRL=0.95; a constant since a17): every handshake connection (a kernel net whose driver is not data: not in the data
     // closure, not a latch, not a memory or DSP port) gets criticality c.  Without a template nothing says which
     // handshake arcs are on the critical cycle; the falling edges and the acknowledges are on it in every iteration and
     // no line is sized against them (test_stdint's DPATH route: 26 % of the cycle is falling edges), so a uniform weight
     // on all of them is the template-free stand-in for the cycle's own criticality.
-    static const double ctrl_c = env_d("NEXTPNR_ASYNC_CTRL", 0);
+    static const double ctrl_c = kCtrlC;
     int nctrl = 0;
     if (ctrl_c > 0) {
         const auto &dcl = data_closure(ctx);

@@ -1431,14 +1431,8 @@ struct Arch : BaseCtx
     // cheaper pin is popped first.  The chipdb has no permutation pip FROM physical A6, so A6 is reached only by logical
     // A6 (I5): NEXTPNR_LUT_A6 (assignCriticalA6) puts a LUT's most critical input there before routing.  And physical A6 is closed to a site whose 5LUT is used (a 5LUT cannot see A6, and a fractured LUT6_2
     // needs A6 = 1: its VCC tie is routed after the signals, so a cheap A6 would otherwise be taken by a signal).
-    static bool lutPinDelayOn()
-    {
-        static const bool on = [] {
-            const char *p = getenv("NEXTPNR_LUT_PIN_DELAY");
-            return p != nullptr && atoi(p) != 0;
-        }();
-        return on;
-    }
+    // adopted with flow v16 (was NEXTPNR_LUT_PIN_DELAY=1); always on since a17 (the owner: a fix is just fixed)
+    static bool lutPinDelayOn() { return true; }
 
     DelayInfo getPipDelay(PipId pip) const
     {
