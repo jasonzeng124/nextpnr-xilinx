@@ -473,7 +473,10 @@ void Arch::sizeLines()
         if (r == 1 && fmin > 0 && fm < fmin) {
             if (summary)
                 summary << "round 1 bench_clock " << fm << " below fmin " << fmin << "\n" << std::flush;
-            log_error("sizer: bench clock %.2f MHz after the first route, below NEXTPNR_SIZER_FMIN %.2f: re-place\n",
+            // worded as build_bench.sh's refusal ("TIMING FAILED: X MHz < Y MHz target"), which it copies from this
+            // ERROR line into build.log, so auto_size.sh's bench-clock retry (seed S+100, S+200) catches it unchanged
+            log_error("sizer: TIMING FAILED: %.2f MHz < %.2f MHz target (bench clock after the first route, "
+                      "NEXTPNR_SIZER_FMIN): re-place before any rule evaluation\n",
                       fm, fmin);
         }
         std::string cmd = std::string(sizer) + " '" + rd + "' " + std::to_string(r) + " > '" + rd + "/sizer.log' 2>&1";
