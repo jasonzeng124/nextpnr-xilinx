@@ -2815,16 +2815,12 @@ bool Arch::route()
     // NEXTPNR_LUT_PIN_DELAY charges the router), which the judge's SDF and the silicon charge; the stock report
     // charged none, so a pin-blind route reported faster than it is and a pin-aware one slower (437 flow v15 / v16
     // routes: pin-blind 104.5 / 96.4 MHz median bench clock, pin-inclusive 79.8 / 90.1).  Only this report: the
-    // route, the SDF and every later delay are as before.  NEXTPNR_LUT_PIN_STA=0: the old pin-blind report.
+    // route, the SDF and every later delay are as before.
     if (router == "router2") {
-        const char *e = getenv("NEXTPNR_LUT_PIN_STA");
-        const bool pins = e == nullptr || atoi(e) != 0;
-        if (pins) {
-            if (lut_pin_wire.empty())
-                setupLutPinWires();
-            log_info("Final timing analysis: each LUT input pin's site-pin delay charged (NEXTPNR_LUT_PIN_STA=0: not)\n");
-            lut_pin_routing = true;
-        }
+        if (lut_pin_wire.empty())
+            setupLutPinWires();
+        log_info("Final timing analysis: each LUT input pin's site-pin delay charged\n");
+        lut_pin_routing = true;
         timing_analysis(getCtx(), true /* slack_histogram */, true /* print_fmax */, true /* print_path */,
                         false /* warn_on_failure */);
         lut_pin_routing = false;

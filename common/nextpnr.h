@@ -854,7 +854,7 @@ struct Context : Arch, DeterministicRNG
     bool verbose = false;
     bool debug = false;
     bool force = false;
-    // asyncfpga3 npnr: in-process re-place (command.cc's exec(), NEXTPNR_SIZER_REPLACE=N): this run is attempt
+    // asyncfpga3 npnr: in-process re-place (command.cc's exec(), at most 8 attempts): this run is attempt
     // replace_attempt (0 = the command line's seed, k = seed + 100 k, the flow's retry seeds); replace_left more may follow
     int replace_attempt = 0, replace_left = 0;
 

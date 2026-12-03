@@ -43,7 +43,7 @@ struct log_execution_error_exception
 };
 
 // asyncfpga3 npnr: a step asks for the whole run again, from the input netlist on the next seed (command.cc's exec();
-// NEXTPNR_SIZER_REPLACE). Thrown only while Context::replace_left > 0.
+// re-place in process). Thrown only while Context::replace_left > 0.
 struct replace_request_exception
 {
 };

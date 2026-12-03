@@ -19,8 +19,10 @@
  *  to the cell state, then undone) to <dir>/r<round>/{routed.json,nextpnr.sdf}, runs "<cmd> <dir>/r<round> <round>",
  *  which runs the flow's sizing rule unchanged and writes <dir>/r<round>/chains.tsv ("<chain base> <elements>") and
  *  status.txt ("clean 0" or "short <rows>"), and applies the proposal.  Rounds 1-2 follow it; later rounds only
- *  lengthen.  NEXTPNR_SIZER_ROUNDS (default 6) edit rounds, then one last evaluation; NEXTPNR_SIZER_DIR (default
- *  ./sizer).
+ *  lengthen.  6 edit rounds at most, then one last evaluation; NEXTPNR_SIZER_DIR (default ./sizer).
+ *  The bench clock must meet --freq (the flow's 83 MHz): a first route below it is not sized; nextpnr re-places it in
+ *  the same process on the next seed (common/command.cc's exec(): S + 100 k, the flow's own retry seeds; at most 8
+ *  attempts), and so for a sized route whose bench clock ends below it.  The last attempt fails with "TIMING FAILED".
  */
 
 #include <algorithm>
@@ -465,13 +467,12 @@ void Arch::sizeLines()
     if (sizer == nullptr)
         return;
     std::string dir = getenv("NEXTPNR_SIZER_DIR") ? getenv("NEXTPNR_SIZER_DIR") : "sizer";
-    int rounds = getenv("NEXTPNR_SIZER_ROUNDS") ? atoi(getenv("NEXTPNR_SIZER_ROUNDS")) : 6;
-    // NEXTPNR_SIZER_FMIN=<MHz>: a first route whose bench clock is below it fails here, before any rule evaluation, so
-    // the flow re-places at once instead of after the rounds (a route the rounds cannot speed up)
-    double fmin = getenv("NEXTPNR_SIZER_FMIN") ? atof(getenv("NEXTPNR_SIZER_FMIN")) : 0.0;
+    const int rounds = 6;
+    // the bench clock's bar is --freq (no bar without one: nextpnr then picks its own target, auto_freq)
+    double fmin = ctx->setting<bool>("auto_freq") ? 0.0 : ctx->setting<float>("target_freq") / 1e6;
     std::ofstream summary;
-    // NEXTPNR_SIZER_REPLACE: before the run starts again, this attempt's round dirs and race_lines.txt (which the rounds
-    // read) move to DIR/attemptK, so the next attempt starts from a dir like a fresh run's (summary.txt is appended to)
+    // a re-place: before the run starts again, this attempt's round dirs and race_lines.txt (which the rounds read)
+    // move to DIR/attemptK, so the next attempt starts from a dir like a fresh run's (summary.txt is appended to)
     auto set_aside = [&]() {
         std::string a = "attempt" + std::to_string(getCtx()->replace_attempt + 1);
         std::string cmd = "cd '" + dir + "' && mkdir -p " + a + " && for f in r[0-9]* race_lines.txt; do if [ -e \"$f\" ]; " +
@@ -490,11 +491,11 @@ void Arch::sizeLines()
         if (r == 1 && fmin > 0 && fm < fmin) {
             if (summary)
                 summary << "round 1 bench_clock " << fm << " below fmin " << fmin << "\n" << std::flush;
-            // NEXTPNR_SIZER_REPLACE=N: while tries are left, the run starts again in this process on the next seed
-            // (common/command.cc's exec()); the flow sees only the route that made it, or the last attempt's refusal
+            // while attempts are left, the run starts again in this process on the next seed (common/command.cc's
+            // exec()); the flow sees only the route that made it, or the last attempt's refusal
             if (getCtx()->replace_left > 0) {
-                log_info("sizer: bench clock %.2f MHz < %.2f MHz after the first route (NEXTPNR_SIZER_FMIN): re-place "
-                         "in this process, %d attempt(s) left (NEXTPNR_SIZER_REPLACE)\n",
+                log_info("sizer: bench clock %.2f MHz < %.2f MHz (--freq) after the first route: re-place in this "
+                         "process, %d attempt(s) left\n",
                          fm, fmin, getCtx()->replace_left);
                 if (summary)
                     summary << "re-place: attempt " << getCtx()->replace_attempt + 1 << " missed; next seed\n"
@@ -505,8 +506,8 @@ void Arch::sizeLines()
             // worded as build_bench.sh's refusal ("TIMING FAILED: X MHz < Y MHz target"), which it copies from this
             // ERROR line into build.log, so auto_size.sh's bench-clock retry (seed S+100, S+200) catches it unchanged
             log_error("sizer: TIMING FAILED: %.2f MHz < %.2f MHz target (bench clock after the first route, "
-                      "NEXTPNR_SIZER_FMIN): re-place before any rule evaluation\n",
-                      fm, fmin);
+                      "%d attempt(s)): re-place before any rule evaluation\n",
+                      fm, fmin, getCtx()->replace_attempt + 1);
         }
         std::string cmd = std::string(sizer) + " '" + rd + "' " + std::to_string(r) + " > '" + rd + "/sizer.log' 2>&1";
         int rc = system(cmd.c_str());
@@ -555,11 +556,11 @@ void Arch::sizeLines()
         if (last) {
             log_info("sizer: %s after %d evaluation(s): %d -> %d elements (%.1fs)\n", clean ? "CLEAN" : "NOT CLEAN", r,
                      elems, now, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
-            // the last round made no edit, so fm is the shipped route's bench clock: below NEXTPNR_SIZER_FMIN,
+            // the last round made no edit, so fm is the shipped route's bench clock: below --freq,
             // build_bench.sh would refuse it and the flow retry on the next seed; with tries left, do that here
             if (fmin > 0 && fm < fmin && getCtx()->replace_left > 0) {
-                log_info("sizer: bench clock %.2f MHz < %.2f MHz after the rounds (NEXTPNR_SIZER_FMIN): re-place in "
-                         "this process, %d attempt(s) left (NEXTPNR_SIZER_REPLACE)\n",
+                log_info("sizer: bench clock %.2f MHz < %.2f MHz (--freq) after the rounds: re-place in this process, "
+                         "%d attempt(s) left\n",
                          fm, fmin, getCtx()->replace_left);
                 if (summary)
                     summary << "re-place: attempt " << getCtx()->replace_attempt + 1
@@ -578,7 +579,7 @@ void Arch::sizeLines()
 
 // write the routed design as nextpnr will write it (fixupRouting's LUT pin permutation applied), then undo the
 // permutation, so the rounds can edit and route on.  Returns the slowest clock's fmax (MHz) on that state, timed as
-// the final report times it (LUT input pin delays charged unless NEXTPNR_LUT_PIN_STA=0).  dir "": time only.
+// the final report times it (each LUT input pin's site-pin delay charged).  dir "": time only.
 double Arch::sizerWrite(const std::string &dir)
 {
     Context *ctx = getCtx();
@@ -621,13 +622,10 @@ double Arch::sizerWrite(const std::string &dir)
     }
     double fmax = 0;
     {
-        const char *e = getenv("NEXTPNR_LUT_PIN_STA");
         bool old = lut_pin_routing;
-        if (e == nullptr || atoi(e) != 0) {
-            if (lut_pin_wire.empty())
-                setupLutPinWires();
-            lut_pin_routing = true;
-        }
+        if (lut_pin_wire.empty())
+            setupLutPinWires();
+        lut_pin_routing = true;
         std::map<IdString, double> fm;
         timing_analysis(ctx, false /* slack_histogram */, true /* print_fmax */, false /* print_path */,
                         false /* warn_on_failure */, &fm);

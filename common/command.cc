@@ -418,14 +418,11 @@ int CommandHandler::exec()
         if (executeBeforeContext())
             return 0;
 
-        // asyncfpga3 npnr: NEXTPNR_SIZER_REPLACE=N (unset or 0: one run, as before): when a step throws
-        // replace_request_exception (the sizer, when the first route misses NEXTPNR_SIZER_FMIN), the whole run starts
-        // again in this process from the input netlist, on seed S + 100 k (k = 1..N, S = --seed): the seeds the flow's
-        // own bench-clock retry uses (auto_size.sh), so attempt k is the route a fresh `--seed S+100k` run gives. The
-        // last attempt fails as before (the sizer's TIMING FAILED line).
-        int tries = 1;
-        if (const char *e = getenv("NEXTPNR_SIZER_REPLACE"))
-            tries += std::max(0, atoi(e));
+        // asyncfpga3 npnr: re-place in process. When a step throws replace_request_exception (the sizer, when the
+        // bench clock misses --freq; placer1's validity defect), the whole run starts again in this process from the
+        // input netlist, on seed S + 100 k (k = 1..7, S = --seed): the seeds the flow's own retry uses (auto_size.sh,
+        // 8 attempts), so attempt k is the route a fresh `--seed S+100k` run gives. The last attempt fails as before.
+        const int tries = 8;
         int seed0 = vm.count("seed") ? vm["seed"].as<int>() : 0;
         int rc = 0;
         for (int k = 0; k < tries; k++) {
@@ -442,7 +439,7 @@ int CommandHandler::exec()
             try {
                 rc = executeMain(std::move(ctx));
             } catch (replace_request_exception) {
-                log_info("re-place: attempt %d of %d starts on seed %d (NEXTPNR_SIZER_REPLACE)\n", k + 2, tries,
+                log_info("re-place: attempt %d of %d starts on seed %d\n", k + 2, tries,
                          seed0 + 100 * (k + 1));
                 continue;
             }
