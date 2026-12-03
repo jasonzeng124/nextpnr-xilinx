@@ -427,16 +427,6 @@ struct Router2
     // critical arcs that want one wire still settle).  On only with NEXTPNR_ROUTER_CRITW=1, or by default with an
     // event-graph template (NEXTPNR_ASYNC_GRAPH); off, every cost is exactly as before.
     bool critw_on = false;
-    // asyncfpga3 npnr, LUT input pins (xilinx, with NEXTPNR_LUT_PIN_DELAY; both off by default: every cost and route as
-    // before).  The six physical inputs differ by up to 511 ps (A1 516 .. A6 5), and two parts of this router chose
-    // among them without regard to the arc:
-    //  - NEXTPNR_LUT_PIN_FWD=t: an arc into a LUT input whose criticality is >= t skips the backwards BFS (which merges
-    //    into the net's own wires by hop count, cost-blind, so its pin is whichever permutation pip comes first) and is
-    //    routed by the forward A*, which pays each pin's delay.
-    //  - NEXTPNR_LUT_PIN_CRIT=w: a pin's cost for an arc of criticality c is c*d + (1-c)*w*(516-d) instead of d (d = the
-    //    pin's delay): a slack arc leans to the slow pins and leaves the fast ones to the critical arcs routed after it.
-    float lut_pin_fwd = -1; // < 0: off
-    float lut_pin_crit_w = 0;
     float crit_weight(const PerNetData &nd, size_t user) const
     {
         if (!critw_on)
@@ -452,15 +442,6 @@ struct Router2
         float cw = crit_weight(nd, user);
         float base_cost = ctx->getDelayNS(ctx->getPipDelay(pip).maxDelay() + ctx->getWireDelay(wire).maxDelay() +
                                           ctx->getDelayEpsilon());
-#ifdef ARCH_XILINX
-        if (lut_pin_crit_w > 0 && ctx->lut_pin_routing) {
-            int lp = ctx->lutPinOf(wire);
-            if (lp >= 0) {
-                float c = nd.arcs.at(user).arc_crit, d = float(ctx->lut_site_pin_ps[lp]);
-                base_cost += ctx->getDelayNS(delay_t((1.0f - c) * (lut_pin_crit_w * (516.0f - d) - d)));
-            }
-        }
-#endif
         float present_cost = present_wire_cost(wd, net->udata);
         float hist_cost = wd.hist_cong_cost;
         if (cw != 1.0f)
@@ -856,14 +837,6 @@ struct Router2
         int backwards_limit = ctx->getBelGlobalBuf(net->driver.cell->bel)
                                       ? cfg.global_backwards_max_iter
                                       : (net->users.size() > 40 ? 20 * cfg.backwards_max_iter : cfg.backwards_max_iter);
-#ifdef ARCH_XILINX
-        if (lut_pin_fwd >= 0 && ctx->lut_pin_routing && ad.arc_crit >= lut_pin_fwd)
-            for (auto uh : ctx->getPipsUphill(dst_wire))
-                if (ctx->lutPinOf(ctx->getPipSrcWire(uh)) >= 0) {
-                    backwards_limit = 0; // NEXTPNR_LUT_PIN_FWD: a LUT input; the forward A* pays the pin delays
-                    break;
-                }
-#endif
         t.backwards_queue.push(wire_to_idx.at(dst_wire));
         while (!t.backwards_queue.empty() && backwards_iter < backwards_limit) {
             int cursor = t.backwards_queue.front();
@@ -1590,16 +1563,6 @@ struct Router2
             critw_on = timing_driven && (e != nullptr ? atoi(e) != 0 : async_timing_requested());
             if (critw_on)
                 log_info("router2: critical arcs route for delay (crit_weight = max(0.05, 1 - crit^2))\n");
-            const char *f = getenv("NEXTPNR_LUT_PIN_FWD");
-            if (f != nullptr && *f)
-                lut_pin_fwd = float(atof(f));
-            const char *w = getenv("NEXTPNR_LUT_PIN_CRIT");
-            if (w != nullptr && *w)
-                lut_pin_crit_w = float(atof(w));
-            if (lut_pin_fwd >= 0 || lut_pin_crit_w > 0)
-                log_info("router2: LUT input pins: forward A* for arcs with crit >= %.2f (NEXTPNR_LUT_PIN_FWD, < 0 off), "
-                         "slack arcs lean to slow pins with weight %.2f (NEXTPNR_LUT_PIN_CRIT)\n",
-                         lut_pin_fwd, lut_pin_crit_w);
         }
         log_info("Running main router loop...\n");
         do {
