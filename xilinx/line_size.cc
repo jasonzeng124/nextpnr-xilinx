@@ -183,7 +183,17 @@ void prune_net(Context *ctx, NetInfo *ni)
         ctx->unbindWire(w);
 }
 
-// the nearest LUT site (6LUT, its 5LUT free too) to `at` that is legal for c; binds c there
+bool pins_free(Context *ctx, BelId bel)
+{
+    for (IdString p : ctx->getBelPins(bel)) {
+        WireId w = ctx->getBelPinWire(bel, p);
+        if (w != WireId() && !ctx->checkWireAvail(w))
+            return false;
+    }
+    return true;
+}
+
+// the nearest LUT site (6LUT, its 5LUT free too, no route on their pins) to `at` that is legal for c; binds c there
 bool place_near(Context *ctx, CellInfo *c, Loc at, int maxr = 40)
 {
     for (int r = 0; r <= maxr; r++) {
@@ -202,6 +212,10 @@ bool place_near(Context *ctx, CellInfo *c, Loc at, int maxr = 40)
                         continue;
                     BelId b5 = ctx->getBelByLocation(Loc(l.x, l.y, (l.z & ~0xF) | BEL_5LUT));
                     if (!ctx->checkBelAvail(b) || (b5 != BelId() && !ctx->checkBelAvail(b5)))
+                        continue;
+                    // a free slot may still carry a route: a LUT route-through or a ground driver uses its pin wires,
+                    // and binding a cell there makes that pip unavailable (router2 then fails to bind the arc)
+                    if (!pins_free(ctx, b) || (b5 != BelId() && !pins_free(ctx, b5)))
                         continue;
                     cand.push_back({{std::abs(x - at.x) + std::abs(y - at.y), x * 4096 + y, l.z}, b});
                 }

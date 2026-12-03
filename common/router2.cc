@@ -1208,6 +1208,9 @@ struct Router2
                 if (ctx->getBoundWireNet(cursor) == net)
                     break; // hit the part of the net that is already bound
                 else {
+                    if (getenv("NEXTPNR_R2_BINDLOG"))
+                        log_info("bind fail: net %s arc %d: wire %s bound to %s\n", ctx->nameOf(net), usr_idx,
+                                 ctx->nameOfWire(cursor), ctx->nameOf(ctx->getBoundWireNet(cursor)));
                     success = false;
                     break;
                 }
@@ -1220,6 +1223,9 @@ struct Router2
             }
             auto &p = wd.bound_nets.at(net->udata).second;
             if (!ctx->checkPipAvail(p)) {
+                if (getenv("NEXTPNR_R2_BINDLOG"))
+                    log_info("bind fail: net %s arc %d: pip %s unavailable (bound to %s)\n", ctx->nameOf(net), usr_idx,
+                             ctx->nameOfPip(p), ctx->getBoundPipNet(p) ? ctx->nameOf(ctx->getBoundPipNet(p)) : "-");
                 success = false;
                 break;
             } else {
@@ -1245,6 +1251,19 @@ struct Router2
     {
         bool success = true;
         std::vector<WireId> net_wires;
+        // keep_routed: every net still holds its old route in the Arch API, so unbind them all before binding any
+        // (net by net, a net that took a wire another net left would find it still bound to that net: archfail)
+        if (cfg.keep_routed)
+            for (auto net : nets_by_udata) {
+                if (net->name == ctx->id("$PACKER_GND_NET") || net->name == ctx->id("$PACKER_VCC_NET"))
+                    continue;
+                net_wires.clear();
+                for (auto &w : net->wires)
+                    if (w.second.strength <= STRENGTH_STRONG)
+                        net_wires.push_back(w.first);
+                for (auto w : net_wires)
+                    ctx->unbindWire(w);
+            }
         for (auto net : nets_by_udata) {
 #ifdef ARCH_ECP5
             if (net->is_global)
