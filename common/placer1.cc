@@ -538,6 +538,13 @@ class SAPlacer
                     log_warning("post-placement validity check failed for Bel '%s' "
                                 "(%s)\n",
                                 ctx->getBelName(bel).c_str(ctx), cell_text.c_str());
+                } else if (ctx->replace_left > 0) {
+                    // asyncfpga3 npnr: a placer defect another seed walks past (the flow's AUTO_PNR_RETRY): re-place in
+                    // this process on the next seed (NEXTPNR_SIZER_REPLACE; common/command.cc's exec())
+                    log_warning("post-placement validity check failed for Bel '%s' (%s): re-place in this process, %d "
+                                "attempt(s) left (NEXTPNR_SIZER_REPLACE)\n",
+                                ctx->getBelName(bel).c_str(ctx), cell_text.c_str(), ctx->replace_left);
+                    throw replace_request_exception();
                 } else {
                     log_error("post-placement validity check failed for Bel '%s' "
                               "(%s)\n",

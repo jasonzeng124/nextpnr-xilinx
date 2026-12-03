@@ -470,6 +470,15 @@ void Arch::sizeLines()
     // the flow re-places at once instead of after the rounds (a route the rounds cannot speed up)
     double fmin = getenv("NEXTPNR_SIZER_FMIN") ? atof(getenv("NEXTPNR_SIZER_FMIN")) : 0.0;
     std::ofstream summary;
+    // NEXTPNR_SIZER_REPLACE: before the run starts again, this attempt's round dirs and race_lines.txt (which the rounds
+    // read) move to DIR/attemptK, so the next attempt starts from a dir like a fresh run's (summary.txt is appended to)
+    auto set_aside = [&]() {
+        std::string a = "attempt" + std::to_string(getCtx()->replace_attempt + 1);
+        std::string cmd = "cd '" + dir + "' && mkdir -p " + a + " && for f in r[0-9]* race_lines.txt; do if [ -e \"$f\" ]; " +
+                          "then mv \"$f\" " + a + "/ || exit 1; fi; done";
+        if (system(cmd.c_str()) != 0)
+            log_error("sizer: cannot set %s/%s aside\n", dir.c_str(), a.c_str());
+    };
     if (system(("mkdir -p '" + dir + "'").c_str()) == 0)
         summary.open(dir + "/summary.txt", getCtx()->replace_attempt > 0 ? std::ios::app : std::ios::trunc);
     for (int r = 1; r <= rounds + 1; r++) {
@@ -490,6 +499,7 @@ void Arch::sizeLines()
                 if (summary)
                     summary << "re-place: attempt " << getCtx()->replace_attempt + 1 << " missed; next seed\n"
                             << std::flush;
+                set_aside();
                 throw replace_request_exception();
             }
             // worded as build_bench.sh's refusal ("TIMING FAILED: X MHz < Y MHz target"), which it copies from this
@@ -545,6 +555,19 @@ void Arch::sizeLines()
         if (last) {
             log_info("sizer: %s after %d evaluation(s): %d -> %d elements (%.1fs)\n", clean ? "CLEAN" : "NOT CLEAN", r,
                      elems, now, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
+            // the last round made no edit, so fm is the shipped route's bench clock: below NEXTPNR_SIZER_FMIN,
+            // build_bench.sh would refuse it and the flow retry on the next seed; with tries left, do that here
+            if (fmin > 0 && fm < fmin && getCtx()->replace_left > 0) {
+                log_info("sizer: bench clock %.2f MHz < %.2f MHz after the rounds (NEXTPNR_SIZER_FMIN): re-place in "
+                         "this process, %d attempt(s) left (NEXTPNR_SIZER_REPLACE)\n",
+                         fm, fmin, getCtx()->replace_left);
+                if (summary)
+                    summary << "re-place: attempt " << getCtx()->replace_attempt + 1
+                            << " missed after the rounds; next seed\n"
+                            << std::flush;
+                set_aside();
+                throw replace_request_exception();
+            }
             break;
         }
     }
