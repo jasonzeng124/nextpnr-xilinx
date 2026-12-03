@@ -1026,8 +1026,11 @@ struct Router2
         for (size_t i = 0; i < net->users.size(); i++) {
             // Ripup failed arcs to start with
             // Check if arc is already legally routed
-            if (check_arc_routing(net, i))
+            if (check_arc_routing(net, i)) {
+                if (cfg.keep_routed)
+                    nets.at(net->udata).arcs.at(i).routed = true;
                 continue;
+            }
             auto &usr = net->users.at(i);
             WireId dst_wire = ctx->getNetinfoSinkWire(net, usr);
             // Case of arcs that were pre-routed strongly (e.g. clocks)

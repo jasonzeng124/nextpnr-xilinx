@@ -2799,6 +2799,10 @@ bool Arch::route()
     // exited 255; as a post-router fill it only consumes leftover resources.
     routeVcc();
     repairConstSinks();
+    // asyncfpga3 npnr: size the kernel's delay lines in place on this route (xilinx/line_size.cc), before the LUT pin
+    // permutation is made final
+    if (router == "router2" && (getenv("NEXTPNR_SIZER") != nullptr || getenv("NEXTPNR_SIZE_SET") != nullptr))
+        sizeLines();
     fixupRouting();
     // router1 runs its own final timing analysis; the router2 flow
     // historically ended without one, so the last "Max frequency" lines the

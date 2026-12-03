@@ -49,6 +49,10 @@ struct Router2Cfg
 
     // Print additional performance profiling information
     bool perf_profile = false;
+    // keep_routed: an arc already legally routed when router2 starts is kept AND re-bound at the end (bind_and_check
+    // re-binds only arcs marked routed, so without this a second router2 call on a routed design drops every arc it
+    // did not route itself).  asyncfpga3 npnr's in-place line sizing sets it; off, router2 is unchanged.
+    bool keep_routed = false;
 };
 
 void router2(Context *ctx, const Router2Cfg &cfg);

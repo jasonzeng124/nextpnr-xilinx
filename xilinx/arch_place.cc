@@ -1696,7 +1696,7 @@ void Arch::fixupPlacement()
     }
 }
 
-void Arch::fixupRouting()
+void Arch::fixupRouting(bool lut_perm_only)
 {
     log_info("Running post-routing legalisation...\n");
     /*
@@ -1822,6 +1822,8 @@ void Arch::fixupRouting()
         }
     }
     log_info("Recorded %d permuted LUT input pins as routed sink wires\n", permuted_pins);
+    if (lut_perm_only)
+        return;
     /*
      * Route PAD nets which won't have been routed due to inout issues
      */

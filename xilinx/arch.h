@@ -1711,7 +1711,11 @@ struct Arch : BaseCtx
     void assignCellInfo(CellInfo *cell);
 
     void fixupPlacement();
-    void fixupRouting();
+    // lut_perm_only: only the LUT pin permutation (sizerWrite applies it to a copy of the cell state)
+    void fixupRouting(bool lut_perm_only = false);
+    // asyncfpga3 npnr: delay-line sizing in place after routing (xilinx/line_size.cc; NEXTPNR_SIZER, NEXTPNR_SIZE_SET)
+    void sizeLines();
+    void sizerWrite(const std::string &dir);
 
     void routeVcc();
     void repairConstSinks();
