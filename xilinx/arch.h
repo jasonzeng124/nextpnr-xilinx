@@ -1715,7 +1715,7 @@ struct Arch : BaseCtx
     void fixupRouting(bool lut_perm_only = false);
     // asyncfpga3 npnr: delay-line sizing in place after routing (xilinx/line_size.cc; NEXTPNR_SIZER, NEXTPNR_SIZE_SET)
     void sizeLines();
-    void sizerWrite(const std::string &dir);
+    double sizerWrite(const std::string &dir);
 
     void routeVcc();
     void repairConstSinks();

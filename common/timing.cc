@@ -870,7 +870,8 @@ std::string Context::reportJson()
     return json;
 }
 
-void timing_analysis(Context *ctx, bool print_histogram, bool print_fmax, bool print_path, bool warn_on_failure)
+void timing_analysis(Context *ctx, bool print_histogram, bool print_fmax, bool print_path, bool warn_on_failure,
+                     std::map<IdString, double> *fmax_out)
 {
     auto format_event = [ctx](const ClockEvent &e, int field_width = 0) {
         std::string value;
@@ -931,6 +932,8 @@ void timing_analysis(Context *ctx, bool print_histogram, bool print_fmax, bool p
         if (clock_reports.empty()) {
             log_warning("No clocks found in design\n");
         }
+        if (fmax_out != nullptr)
+            *fmax_out = clock_fmax;
 
         std::sort(xclock_paths.begin(), xclock_paths.end(), [ctx](const ClockPair &a, const ClockPair &b) {
             if (a.start.clock.str(ctx) < b.start.clock.str(ctx))

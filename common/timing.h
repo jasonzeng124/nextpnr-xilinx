@@ -29,8 +29,9 @@ void assign_budget(Context *ctx, bool quiet = false);
 
 // Perform timing analysis and print out the fmax, and optionally the
 //    critical path
+//    fmax_out: if given, receives each clock's fmax in MHz (needs print_fmax or print_path)
 void timing_analysis(Context *ctx, bool slack_histogram = true, bool print_fmax = true, bool print_path = false,
-                     bool warn_on_failure = false);
+                     bool warn_on_failure = false, std::map<IdString, double> *fmax_out = nullptr);
 
 // Data for the timing optimisation algorithm
 struct NetCriticalityInfo

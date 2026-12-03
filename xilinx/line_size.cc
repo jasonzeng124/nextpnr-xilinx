@@ -38,6 +38,7 @@
 #include "log.h"
 #include "nextpnr.h"
 #include "router2.h"
+#include "timing.h"
 #include "util.h"
 
 NEXTPNR_NAMESPACE_BEGIN
@@ -440,13 +441,15 @@ void Arch::sizeLines()
 
     if (const char *set = getenv("NEXTPNR_SIZE_SET")) {
         EditCount ec;
+        double f0 = sizerWrite("");
         apply(read_targets(set), false, ec);
+        double f1 = sizerWrite("");
         int after = 0;
         for (auto &cp : chains)
             after += int(cp.second.el.size());
         log_info("sizer: NEXTPNR_SIZE_SET %s: %d line(s) lengthened (+%d), %d shortened (-%d), %d refused; %d -> %d "
-                 "elements (%.1fs)\n",
-                 set, ec.grown, ec.added, ec.cut, ec.removed, ec.refused, elems, after,
+                 "elements; bench clock %.2f -> %.2f MHz (%.1fs)\n",
+                 set, ec.grown, ec.added, ec.cut, ec.removed, ec.refused, elems, after, f0, f1,
                  std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
         return;
     }
@@ -455,6 +458,9 @@ void Arch::sizeLines()
         return;
     std::string dir = getenv("NEXTPNR_SIZER_DIR") ? getenv("NEXTPNR_SIZER_DIR") : "sizer";
     int rounds = getenv("NEXTPNR_SIZER_ROUNDS") ? atoi(getenv("NEXTPNR_SIZER_ROUNDS")) : 6;
+    // NEXTPNR_SIZER_FMIN=<MHz>: a first route whose bench clock is below it fails here, before any rule evaluation, so
+    // the flow re-places at once instead of after the rounds (a route the rounds cannot speed up)
+    double fmin = getenv("NEXTPNR_SIZER_FMIN") ? atof(getenv("NEXTPNR_SIZER_FMIN")) : 0.0;
     std::ofstream summary;
     if (system(("mkdir -p '" + dir + "'").c_str()) == 0)
         summary.open(dir + "/summary.txt");
@@ -463,7 +469,13 @@ void Arch::sizeLines()
         std::string rd = dir + "/r" + std::to_string(r);
         if (system(("mkdir -p '" + rd + "'").c_str()) != 0)
             log_error("sizer: cannot make %s\n", rd.c_str());
-        sizerWrite(rd);
+        double fm = sizerWrite(rd);
+        if (r == 1 && fmin > 0 && fm < fmin) {
+            if (summary)
+                summary << "round 1 bench_clock " << fm << " below fmin " << fmin << "\n" << std::flush;
+            log_error("sizer: bench clock %.2f MHz after the first route, below NEXTPNR_SIZER_FMIN %.2f: re-place\n",
+                      fm, fmin);
+        }
         std::string cmd = std::string(sizer) + " '" + rd + "' " + std::to_string(r) + " > '" + rd + "/sizer.log' 2>&1";
         int rc = system(cmd.c_str());
         std::string status = "none";
@@ -500,13 +512,13 @@ void Arch::sizeLines()
         for (auto &cp : chains)
             now += int(cp.second.el.size());
         log_info("sizer: round %d: rule %s; proposal lengthens %d, shortens %d%s; applied +%d / -%d elements, %d "
-                 "refused; %d elements; %.1fs\n",
+                 "refused; %d elements; bench clock %.2f MHz before the edits; %.1fs\n",
                  r, status.c_str(), up, down, raise_only ? " (raise only)" : "", ec.added, ec.removed, ec.refused,
-                 now, ts);
+                 now, fm, ts);
         if (summary)
             summary << "round " << r << " " << status << " up " << up << " down " << down << " added " << ec.added
                     << " removed " << ec.removed << " refused " << ec.refused << " elements " << now << " seconds "
-                    << ts << (last ? " final" : "") << "\n";
+                    << ts << " bench_clock " << fm << (last ? " final" : "") << "\n";
         if (last) {
             log_info("sizer: %s after %d evaluation(s): %d -> %d elements (%.1fs)\n", clean ? "CLEAN" : "NOT CLEAN", r,
                      elems, now, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
@@ -519,8 +531,9 @@ void Arch::sizeLines()
 }
 
 // write the routed design as nextpnr will write it (fixupRouting's LUT pin permutation applied), then undo the
-// permutation, so the rounds can edit and route on
-void Arch::sizerWrite(const std::string &dir)
+// permutation, so the rounds can edit and route on.  Returns the slowest clock's fmax (MHz) on that state, timed as
+// the final report times it (LUT input pin delays charged unless NEXTPNR_LUT_PIN_STA=0).  dir "": time only.
+double Arch::sizerWrite(const std::string &dir)
 {
     Context *ctx = getCtx();
     struct Snap
@@ -547,16 +560,35 @@ void Arch::sizerWrite(const std::string &dir)
         snaps.push_back(std::move(s));
     }
     fixupRouting(true);
-    archInfoToAttributes();
-    {
-        std::string fn = dir + "/routed.json";
-        std::ofstream f(fn);
-        if (!write_json_file(f, fn, ctx))
-            log_error("sizer: writing %s failed\n", fn.c_str());
+    if (!dir.empty()) {
+        archInfoToAttributes();
+        {
+            std::string fn = dir + "/routed.json";
+            std::ofstream f(fn);
+            if (!write_json_file(f, fn, ctx))
+                log_error("sizer: writing %s failed\n", fn.c_str());
+        }
+        {
+            std::ofstream f(dir + "/nextpnr.sdf");
+            ctx->writeSDF(f, false);
+        }
     }
+    double fmax = 0;
     {
-        std::ofstream f(dir + "/nextpnr.sdf");
-        ctx->writeSDF(f, false);
+        const char *e = getenv("NEXTPNR_LUT_PIN_STA");
+        bool old = lut_pin_routing;
+        if (e == nullptr || atoi(e) != 0) {
+            if (lut_pin_wire.empty())
+                setupLutPinWires();
+            lut_pin_routing = true;
+        }
+        std::map<IdString, double> fm;
+        timing_analysis(ctx, false /* slack_histogram */, true /* print_fmax */, false /* print_path */,
+                        false /* warn_on_failure */, &fm);
+        lut_pin_routing = old;
+        for (auto &c : fm)
+            if (fmax == 0 || c.second < fmax)
+                fmax = c.second;
     }
     int restored = 0;
     for (auto &s : snaps) {
@@ -588,7 +620,9 @@ void Arch::sizerWrite(const std::string &dir)
         c->pins = s.pins;
         assignCellInfo(c);
     }
-    log_info("sizer: wrote %s (%d LUT cells' pin permutation undone)\n", dir.c_str(), restored);
+    log_info("sizer: wrote %s (%d LUT cells' pin permutation undone); bench clock %.2f MHz\n",
+             dir.empty() ? "nothing" : dir.c_str(), restored, fmax);
+    return fmax;
 }
 
 NEXTPNR_NAMESPACE_END
