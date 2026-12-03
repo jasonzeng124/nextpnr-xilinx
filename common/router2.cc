@@ -346,6 +346,52 @@ struct Router2
         }
     }
 
+    // keep_routed (asyncfpga3 npnr): per-arc use counts for the routes that exist when router2 starts.  setup_wires
+    // records each bound wire once, so ripping up one arc of a trunk shared by several arcs would drop the trunk from
+    // the others (map::at in a later rip-up).  Count every legally routed arc's path, mark the arc routed, and forget
+    // wires no arc uses (bind_and_check_all unbinds them at the end).
+    void count_existing_routes()
+    {
+        const IdString gnd = ctx->id("$PACKER_GND_NET"), vcc = ctx->id("$PACKER_VCC_NET");
+        for (auto net : nets_by_udata) {
+            if (net->wires.empty() || net->name == gnd || net->name == vcc)
+                continue;
+            auto &nd = nets.at(net->udata);
+            for (auto &w : net->wires) {
+                if (w.first == nd.src_wire)
+                    continue;
+                auto &wd = wire_data(w.first);
+                auto it = wd.bound_nets.find(net->udata);
+                if (it != wd.bound_nets.end() && !wd.reserved_locked)
+                    it->second.first = 0;
+            }
+            for (size_t i = 0; i < net->users.size(); i++) {
+                if (!check_arc_routing(net, i))
+                    continue;
+                auto &ad = nd.arcs.at(i);
+                WireId cursor = ad.sink_wire;
+                while (cursor != nd.src_wire) {
+                    auto &wd = wire_data(cursor);
+                    auto &b = wd.bound_nets.at(net->udata);
+                    if (!wd.reserved_locked)
+                        ++b.first;
+                    if (b.second == PipId())
+                        break;
+                    cursor = ctx->getPipSrcWire(b.second);
+                }
+                ad.routed = true;
+            }
+            for (auto &w : net->wires) {
+                if (w.first == nd.src_wire)
+                    continue;
+                auto &wd = wire_data(w.first);
+                auto it = wd.bound_nets.find(net->udata);
+                if (it != wd.bound_nets.end() && it->second.first == 0)
+                    wd.bound_nets.erase(it);
+            }
+        }
+    }
+
     void unbind_pip_internal(NetInfo *net, size_t user, WireId wire)
     {
         auto &b = wire_data(wire).bound_nets.at(net->udata);
@@ -1454,6 +1500,8 @@ struct Router2
         auto rstart = std::chrono::high_resolution_clock::now();
         setup_nets();
         setup_wires();
+        if (cfg.keep_routed)
+            count_existing_routes();
         find_all_reserved_wires();
         partition_nets();
         curr_cong_weight = cfg.init_curr_cong_weight;
