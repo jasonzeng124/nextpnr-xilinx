@@ -404,6 +404,12 @@ void Arch::sizeLines()
         for (auto n : rip)
             if (nets.count(n))
                 ctx->ripupNet(n);
+        // the constant nets are laid after the signal nets (route()'s fill pass, routeVcc), and router2 never moves
+        // one: a re-routed signal net that needs a wire GND holds cannot converge (memsum s1: INT_L_X14Y52/BYP_ALT4,
+        // core_o_req against $PACKER_GND_NET, 1 overused wire for 50 iterations).  Rip them and lay them again after.
+        for (auto cn : {id("$PACKER_GND_NET"), id("$PACKER_VCC_NET")})
+            if (nets.count(cn))
+                ctx->ripupNet(cn);
         auto cfg = Router2Cfg(ctx);
         cfg.bb_margin_x = 4;
         cfg.bb_margin_y = 4;
@@ -413,6 +419,8 @@ void Arch::sizeLines()
         lut_pin_routing = !lut_pin_wire.empty();
         router2(ctx, cfg);
         lut_pin_routing = false;
+        routeVcc();
+        repairConstSinks();
     };
     auto apply = [&](const std::map<std::string, int> &tgt, bool raise_only, EditCount &ec) {
         std::set<IdString> rip, prune;
@@ -521,7 +529,8 @@ void Arch::sizeLines()
         if (summary)
             summary << "round " << r << " " << status << " up " << up << " down " << down << " added " << ec.added
                     << " removed " << ec.removed << " refused " << ec.refused << " elements " << now << " seconds "
-                    << ts << " bench_clock " << fm << (last ? " final" : "") << "\n";
+                    << ts << " bench_clock " << fm << (last ? " final" : "") << "\n"
+                    << std::flush;
         if (last) {
             log_info("sizer: %s after %d evaluation(s): %d -> %d elements (%.1fs)\n", clean ? "CLEAN" : "NOT CLEAN", r,
                      elems, now, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count());
