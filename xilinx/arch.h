@@ -1056,19 +1056,24 @@ struct Arch : BaseCtx
         DelayInfo delay;
         delay.delay = 0;
         if (lut_pin_routing) { // NEXTPNR_LUT_PIN_DELAY (see lutPinDelayOn), while router2 runs
-            static const delay_t site_pin_ps[6] = {516, 507, 344, 284, 112, 5};
-            int pin = -1;
-            if (wire.tile >= 0) {
-                auto &tbl = lut_pin_wire[chip_info->tile_insts[wire.tile].type];
-                if (wire.index < int(tbl.size()))
-                    pin = tbl[wire.index];
-            } else if (wire.index < int(lut_pin_node.size())) {
-                pin = lut_pin_node[wire.index];
-            }
+            int pin = lutPinOf(wire);
             if (pin >= 0)
-                delay.delay = site_pin_ps[pin];
+                delay.delay = lut_site_pin_ps[pin];
         }
         return delay;
+    }
+    // prjxray SLICEL SLOW_MAX site-pin delay of physical LUT input A1..A6 (ps)
+    static constexpr delay_t lut_site_pin_ps[6] = {516, 507, 344, 284, 112, 5};
+    // the physical LUT input pin (0..5 = A1..A6) whose site wire `wire` is, or -1 (always -1 before setupLutPinWires)
+    int lutPinOf(WireId wire) const
+    {
+        if (wire.tile >= 0) {
+            if (lut_pin_wire.empty())
+                return -1;
+            auto &tbl = lut_pin_wire[chip_info->tile_insts[wire.tile].type];
+            return wire.index < int(tbl.size()) ? tbl[wire.index] : -1;
+        }
+        return wire.index < int(lut_pin_node.size()) ? lut_pin_node[wire.index] : -1;
     }
     // the physical LUT input pin (0..5 = A1..A6) whose wire a wire is, or -1: per tile type and tile-local wire index,
     // and per node for a pin wire that is nodal; empty unless NEXTPNR_LUT_PIN_DELAY (setupLutPinWires(), before routing)
