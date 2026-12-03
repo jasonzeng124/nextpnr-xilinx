@@ -1073,8 +1073,11 @@ struct Router2
             // Ripup failed arcs to start with
             // Check if arc is already legally routed
             if (check_arc_routing(net, i)) {
-                if (cfg.keep_routed)
-                    nets.at(net->udata).arcs.at(i).routed = true;
+                // keep_routed: an arc routed when router2 started is marked routed, with its path counted, by
+                // count_existing_routes. An arc that is legal only through another arc's wires (its sink on that
+                // arc's path) stays unrouted, as upstream: marking it routed here without counting its path made its
+                // later rip-up take the other arc's counts, drop a shared wire, and crash that arc's rip-up
+                // (std::map::at in ripup_arc; a16 A/B 12-03, 11 of 57 tasks)
                 continue;
             }
             auto &usr = net->users.at(i);
