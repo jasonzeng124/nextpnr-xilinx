@@ -471,7 +471,7 @@ void Arch::sizeLines()
     double fmin = getenv("NEXTPNR_SIZER_FMIN") ? atof(getenv("NEXTPNR_SIZER_FMIN")) : 0.0;
     std::ofstream summary;
     if (system(("mkdir -p '" + dir + "'").c_str()) == 0)
-        summary.open(dir + "/summary.txt");
+        summary.open(dir + "/summary.txt", getCtx()->replace_attempt > 0 ? std::ios::app : std::ios::trunc);
     for (int r = 1; r <= rounds + 1; r++) {
         auto tr = std::chrono::steady_clock::now();
         std::string rd = dir + "/r" + std::to_string(r);
@@ -481,6 +481,17 @@ void Arch::sizeLines()
         if (r == 1 && fmin > 0 && fm < fmin) {
             if (summary)
                 summary << "round 1 bench_clock " << fm << " below fmin " << fmin << "\n" << std::flush;
+            // NEXTPNR_SIZER_REPLACE=N: while tries are left, the run starts again in this process on the next seed
+            // (common/command.cc's exec()); the flow sees only the route that made it, or the last attempt's refusal
+            if (getCtx()->replace_left > 0) {
+                log_info("sizer: bench clock %.2f MHz < %.2f MHz after the first route (NEXTPNR_SIZER_FMIN): re-place "
+                         "in this process, %d attempt(s) left (NEXTPNR_SIZER_REPLACE)\n",
+                         fm, fmin, getCtx()->replace_left);
+                if (summary)
+                    summary << "re-place: attempt " << getCtx()->replace_attempt + 1 << " missed; next seed\n"
+                            << std::flush;
+                throw replace_request_exception();
+            }
             // worded as build_bench.sh's refusal ("TIMING FAILED: X MHz < Y MHz target"), which it copies from this
             // ERROR line into build.log, so auto_size.sh's bench-clock retry (seed S+100, S+200) catches it unchanged
             log_error("sizer: TIMING FAILED: %.2f MHz < %.2f MHz target (bench clock after the first route, "

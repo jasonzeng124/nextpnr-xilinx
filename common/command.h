@@ -66,6 +66,7 @@ class CommandHandler
     int argc;
     char **argv;
     std::ofstream logfile;
+    bool python_up = false; // asyncfpga3 npnr: initialised once, kept across in-process re-place attempts
 };
 
 NEXTPNR_NAMESPACE_END

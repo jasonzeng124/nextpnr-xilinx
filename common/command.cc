@@ -311,7 +311,9 @@ int CommandHandler::executeMain(std::unique_ptr<Context> ctx)
     }
 
 #ifndef NO_PYTHON
-    init_python(argv[0], true);
+    if (!python_up) // asyncfpga3 npnr: once per process (a re-place attempt reuses the interpreter; see exec())
+        init_python(argv[0], true);
+    python_up = true;
     python_export_global("ctx", *ctx);
 
     if (vm.count("run")) {
@@ -383,6 +385,7 @@ int CommandHandler::executeMain(std::unique_ptr<Context> ctx)
 
 #ifndef NO_PYTHON
     deinit_python();
+    python_up = false;
 #endif
 
     return had_nonfatal_error ? 1 : 0;
@@ -415,11 +418,36 @@ int CommandHandler::exec()
         if (executeBeforeContext())
             return 0;
 
-        std::unordered_map<std::string, Property> values;
-        std::unique_ptr<Context> ctx = createContext(values);
-        setupContext(ctx.get());
-        setupArchContext(ctx.get());
-        int rc = executeMain(std::move(ctx));
+        // asyncfpga3 npnr: NEXTPNR_SIZER_REPLACE=N (unset or 0: one run, as before): when a step throws
+        // replace_request_exception (the sizer, when the first route misses NEXTPNR_SIZER_FMIN), the whole run starts
+        // again in this process from the input netlist, on seed S + 100 k (k = 1..N, S = --seed): the seeds the flow's
+        // own bench-clock retry uses (auto_size.sh), so attempt k is the route a fresh `--seed S+100k` run gives. The
+        // last attempt fails as before (the sizer's TIMING FAILED line).
+        int tries = 1;
+        if (const char *e = getenv("NEXTPNR_SIZER_REPLACE"))
+            tries += std::max(0, atoi(e));
+        int seed0 = vm.count("seed") ? vm["seed"].as<int>() : 0;
+        int rc = 0;
+        for (int k = 0; k < tries; k++) {
+            std::unordered_map<std::string, Property> values;
+            std::unique_ptr<Context> ctx = createContext(values);
+            setupContext(ctx.get());
+            if (k > 0) {
+                ctx->rngseed(seed0 + 100 * k);
+                ctx->settings[ctx->id("seed")] = ctx->rngstate;
+            }
+            ctx->replace_attempt = k;
+            ctx->replace_left = tries - 1 - k;
+            setupArchContext(ctx.get());
+            try {
+                rc = executeMain(std::move(ctx));
+            } catch (replace_request_exception) {
+                log_info("re-place: attempt %d of %d starts on seed %d (NEXTPNR_SIZER_REPLACE)\n", k + 2, tries,
+                         seed0 + 100 * (k + 1));
+                continue;
+            }
+            break;
+        }
         printFooter();
         return rc;
     } catch (log_execution_error_exception) {
