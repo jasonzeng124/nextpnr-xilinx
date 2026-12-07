@@ -823,6 +823,31 @@ class HeAPPlacer
                 process_arc(lbport);
                 process_arc(ubport);
             });
+            // DPEN springs (tc/x37): bound2bound ties each pin only to the net's two extreme pins, at 1 / fanout, so a
+            // C node's 30-60 sink latch-enable net cannot pull the C node toward the latch whose data path sets a line's
+            // length (async_timing.cc's DPATH gives each enable its own path's criticality).  Each critical connection
+            // of a C node's net (driver *.ctl.u.u) is also a two-pin spring between the C node and that latch, weighted
+            // like a two-pin net's timing term: not divided by the fanout.
+            static const std::string ctl_sfx = ".ctl.u.u";
+            const std::string &dn = ni->driver.cell->name.str(ctx);
+            if (ni->users.size() >= 3 && dn.size() >= ctl_sfx.size() &&
+                dn.compare(dn.size() - ctl_sfx.size(), ctl_sfx.size(), ctl_sfx) == 0 && net_crit.count(ni->name)) {
+                auto &nc = net_crit.at(ni->name);
+                for (size_t i = 0; i < ni->users.size() && i < nc.criticality.size(); i++) {
+                    const float c = nc.criticality.at(i);
+                    PortRef &snk = ni->users.at(i);
+                    if (c <= 0 || snk.cell == nullptr || snk.cell == ni->driver.cell)
+                        continue;
+                    const int d = std::abs(cell_pos(ni->driver.cell) - cell_pos(snk.cell));
+                    double weight = cfg.timingWeight * std::pow(c, cfg.criticalityExponent) /
+                                    std::max<double>(1, (yaxis ? cfg.hpwl_scale_y : cfg.hpwl_scale_x) * d);
+                    weight *= net_weight(ni);
+                    stamp_equation(ni->driver, ni->driver, weight);
+                    stamp_equation(ni->driver, snk, -weight);
+                    stamp_equation(snk, snk, weight);
+                    stamp_equation(snk, ni->driver, -weight);
+                }
+            }
         }
         if (iter != -1) {
             float alpha = cfg.alpha;
