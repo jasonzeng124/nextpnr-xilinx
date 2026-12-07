@@ -630,7 +630,7 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
         size_t idx = 0;
         IdString port;
     };
-    static const bool en_on = env_d("NEXTPNR_ASYNC_DPATH_EN", 0) > 0;
+    static const bool en_on = true; // DPEN (tc/x36): always; was NEXTPNR_ASYNC_DPATH_EN
     std::unordered_map<const CellInfo *, LatchEn> latch_en;
     if (en_on) {
         for (auto &cp : ctx->cells) {
@@ -780,6 +780,45 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
                 auto le = latch_en.find(dc);
                 if (le != latch_en.end())
                     conns.push_back(Conn{le->second.net, le->second.idx, u, path});
+            }
+        }
+    }
+    // DPEN: a launching latch straight into another unit's latch (a mux's data latch .udat., or another link's .lat.;
+    // no logic between) has no cone: its path is the enable's arrival, en->q and the one wire.  It belongs to the
+    // capturing unit, whose line covers it (the rule's A row for that unit); the enable connection gets the same path.
+    for (auto &le : latch_en) {
+        const CellInfo *l = le.first;
+        const std::string &ln = l->name.str(ctx);
+        const std::string lu = ln.substr(0, ln.find('.', 14));
+        for (auto &op : l->ports) {
+            if (op.second.type != PORT_OUT || op.second.net == nullptr || is_const(op.second.net))
+                continue;
+            NetInfo *ni = op.second.net;
+            const double a = en_arr(l, op.first);
+            for (size_t i = 0; i < ni->users.size(); i++) {
+                const CellInfo *sc = ni->users.at(i).cell;
+                if (sc == nullptr || unit_of.count(sc))
+                    continue;
+                const std::string &sn = sc->name.str(ctx);
+                if (sn.compare(0, 14, "bridge_i.udut.") != 0 ||
+                    (sn.find(".lat.") == std::string::npos && sn.find(".udat.") == std::string::npos))
+                    continue;
+                const std::string su = sn.substr(0, sn.find('.', 14));
+                if (su == lu)
+                    continue;
+                auto it = unit_crit.find(su);
+                if (it == unit_crit.end() || it->second <= 0)
+                    continue;
+                auto ins = uidx.emplace(su, int(uc.size()));
+                if (ins.second) {
+                    uc.push_back(it->second);
+                    D.push_back(0);
+                }
+                const int u = ins.first->second;
+                const double path = a + wire(ni, i);
+                conns.push_back(Conn{ni, i, u, path});
+                conns.push_back(Conn{le.second.net, le.second.idx, u, path});
+                D[u] = std::max(D[u], path);
             }
         }
     }
@@ -967,8 +1006,16 @@ bool tf_criticalities(Context *ctx, NetCriticalityMap *net_crit)
                 nc.criticality.assign(ni->users.size(), 0.0f);
             if (nc.slack.size() != ni->users.size())
                 nc.slack.assign(ni->users.size(), 0);
+            // DPEN: a C node's connections into latches (the latch enables) are data paths, not handshake: rule A / A'
+            // launch at the C node, so data_path_crit gives each enable its own path's criticality instead of one
+            // uniform weight on the whole bank (with it, the placer cannot tell the latch that sets a line's length from
+            // the 30-60 others on the same net)
+            static const std::string ctl_sfx = ".ctl.u.u";
+            const bool from_c = dn.size() >= ctl_sfx.size() && dn.compare(dn.size() - ctl_sfx.size(), ctl_sfx.size(), ctl_sfx) == 0;
             for (size_t i = 0; i < ni->users.size(); i++)
                 if (ni->users[i].cell != nullptr && is_kernel(ni->users[i].cell->name, ctx)) {
+                    if (from_c && ni->users[i].cell->name.str(ctx).find(".lat.") != std::string::npos)
+                        continue;
                     nc.criticality[i] = std::max(nc.criticality[i], float(ctrl_c));
                     nctrl++;
                 }
