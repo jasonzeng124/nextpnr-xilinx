@@ -458,12 +458,35 @@ const std::unordered_set<IdString> &data_closure(Context *ctx)
     if (done)
         return dc;
     done = true;
-    auto is_state = [&](const CellInfo *c) {
+    auto feeds_self = [&](const CellInfo *c) {
         for (auto &pp : c->ports)
             if (pp.second.type == PORT_OUT && pp.second.net != nullptr)
                 for (auto &u : pp.second.net->users)
                     if (u.cell == c)
                         return true;
+        return false;
+    };
+    // A state node is a cell whose output feeds one of its own inputs, or the other half of a fractured LUT6_2 whose
+    // paired half is one and whose output it reads: bd_c2n_split (flow v27+) holds the C-element's loop on O5 (the
+    // $LUT5 cell, read by both halves) and drives every reader from O6 (the $LUT6 cell, which does not read its own
+    // output).  The packer pairs the halves (constrain_lut6_2_pairs: the 5LUT's constr_parent is the 6LUT).  Without
+    // the pair rule the q half is not state, and the data closure walks through it from a steer's select gate: 29 of
+    // countloop's 114 link C nodes lost their handshake criticality on v29.
+    auto is_state = [&](const CellInfo *c) {
+        if (feeds_self(c))
+            return true;
+        std::vector<const CellInfo *> sib;
+        if (c->constr_parent != nullptr)
+            sib.push_back(c->constr_parent);
+        for (auto *ch : c->constr_children)
+            sib.push_back(ch);
+        for (const CellInfo *o : sib) {
+            if (o->type != c->type || !feeds_self(o))
+                continue;
+            for (auto &pp : c->ports)
+                if (pp.second.type == PORT_IN && pp.second.net != nullptr && pp.second.net->driver.cell == o)
+                    return true;
+        }
         return false;
     };
     auto walkable = [&](const CellInfo *c) {
@@ -620,60 +643,11 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
                 return int(i);
         return -1;
     };
-    // NEXTPNR_ASYNC_DPATH_EN=1: a latch's enable is part of the data path the rule measures (rule A / A' launch at the
-    // upstream link's C node: C node -> the latch's enable -> en->q -> the operator), so a cone input from a latch
-    // starts at the enable's arrival, and the enable connection takes the path's criticality.  The enable is the
-    // latch's input driven by a C node (a cell named *.ctl.u.u).
-    struct LatchEn
-    {
-        NetInfo *net = nullptr;
-        size_t idx = 0;
-        IdString port;
-    };
-    static const bool en_on = env_d("NEXTPNR_ASYNC_DPATH_EN", 0) > 0;
-    std::unordered_map<const CellInfo *, LatchEn> latch_en;
-    if (en_on) {
-        for (auto &cp : ctx->cells) {
-            const CellInfo *c = cp.second.get();
-            const std::string &cn = c->name.str(ctx);
-            if (cn.compare(0, 14, "bridge_i.udut.") != 0 || cn.find(".lat.") == std::string::npos)
-                continue;
-            for (auto &pp : c->ports) {
-                NetInfo *n = pp.second.net;
-                if (pp.second.type != PORT_IN || n == nullptr || n->driver.cell == nullptr)
-                    continue;
-                const std::string &dn = n->driver.cell->name.str(ctx);
-                static const std::string ctl = ".ctl.u.u";
-                if (dn.size() < ctl.size() || dn.compare(dn.size() - ctl.size(), ctl.size(), ctl) != 0)
-                    continue;
-                int i = user_index(n, c, pp.first);
-                if (i >= 0)
-                    latch_en[c] = LatchEn{n, size_t(i), pp.first};
-                break;
-            }
-        }
-    }
-    static bool en_logged = false;
-    if (en_on && !en_logged) {
-        en_logged = true;
-        int nl = 0;
-        for (auto &cp : ctx->cells)
-            nl += cp.second->name.str(ctx).find(".lat.") != std::string::npos && is_kernel(cp.second->name, ctx);
-        log_info("async-dpath: latch enables in the data paths: %d of %d kernel latch cells have a C-node enable\n",
-                 int(latch_en.size()), nl);
-    }
-    auto en_arr = [&](const CellInfo *l, IdString out_port) -> double {
-        auto it = latch_en.find(l);
-        if (it == latch_en.end())
-            return 0;
-        double cd = cell_d(l, it->second.port, out_port);
-        return net_wire(ctx, it->second.net, it->second.idx, 0.288, 300) + std::max(0.0, cd);
-    };
     auto src_arr = [&](const NetInfo *ni, int u) -> double {
         if (ni->driver.cell == nullptr)
             return 0;
         if (!in_cone(ni->driver.cell, u))
-            return en_on ? en_arr(ni->driver.cell, ni->driver.port) : 0;
+            return 0;
         auto it = arr.find(ni);
         return it == arr.end() ? 0 : it->second;
     };
@@ -776,11 +750,6 @@ int data_path_crit(Context *ctx, NetCriticalityMap *net_crit, const std::unorder
             double path = src_arr(ni, u) + wire(ni, i) + (su == u ? tail(sc, ni->users.at(i).port, u) : 0);
             conns.push_back(Conn{ni, i, u, path});
             D[u] = std::max(D[u], path);
-            if (en_on && su == u && dc != nullptr && du != u) {
-                auto le = latch_en.find(dc);
-                if (le != latch_en.end())
-                    conns.push_back(Conn{le->second.net, le->second.idx, u, path});
-            }
         }
     }
     static int dbg_calls = 0, dbg_routed = 0;
