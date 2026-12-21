@@ -43,6 +43,7 @@
 #include <fstream>
 #include <numeric>
 #include <queue>
+#include <map>
 #include <random>
 #include <limits>
 #include <tuple>
@@ -899,6 +900,184 @@ class HeAPPlacer
         return hpwl;
     }
 
+    // ---- Chains of a scarce type that random legalisation cannot fit (DSP48E1 cascades, 2026-12-21) ----
+    // The strict legaliser below drops each chain at random positions near its solver location, and a chain never
+    // evicts another chain.  With 16 three-DSP cascades on the xc7z010's two 40-site DSP columns (48 / 80), that is
+    // random parking: on some seeds the cascades already placed leave no free run of three for the next one, and the
+    // per-cell budget runs out ("Unable to find legal placement").  Both helpers run only where that error fired, so
+    // every placement that legalised before is unchanged; neither draws a random number.
+
+    // The bel of each member of ci's chain with its root at rloc, or false (off the grid, a wrong bel type, outside
+    // a region, or a member landing on a cell of another chain / a locked cell).  Weak unconstrained cells there are
+    // evictable and do not fail the fit; ci's own members never block.
+    bool chain_fit(CellInfo *ci, Loc rloc, std::vector<std::pair<CellInfo *, BelId>> &targets)
+    {
+        targets.clear();
+        std::queue<std::pair<CellInfo *, Loc>> visit;
+        visit.emplace(ci, rloc);
+        while (!visit.empty()) {
+            CellInfo *vc = visit.front().first;
+            Loc ploc = visit.front().second;
+            visit.pop();
+            BelId target = ctx->getBelByLocation(ploc);
+            if (target == BelId() || ctx->getBelType(target) != vc->type)
+                return false;
+            if (vc->region != nullptr && vc->region->constr_bels && !vc->region->bels.count(target))
+                return false;
+            CellInfo *bound = ctx->getBoundBelCell(target);
+            if (bound != nullptr && !(chain_root.count(bound->name) ? chain_root.at(bound->name) == ci : bound == ci) &&
+                (bound->constr_z != bound->UNCONSTR || bound->constr_parent != nullptr ||
+                 !bound->constr_children.empty() || bound->belStrength > STRENGTH_WEAK))
+                return false;
+            targets.emplace_back(vc, target);
+            for (auto child : vc->constr_children) {
+                Loc cloc = ploc;
+                if (child->constr_x != child->UNCONSTR)
+                    cloc.x += child->constr_x;
+                if (child->constr_y != child->UNCONSTR)
+                    cloc.y += child->constr_y;
+                if (child->constr_z != child->UNCONSTR)
+                    cloc.z = child->constr_abs_z ? child->constr_z : (ploc.z + child->constr_z);
+                visit.emplace(child, cloc);
+            }
+        }
+        return true;
+    }
+
+    // Bind a fit from chain_fit: evict the weak cells there (requeued), bind the members STRONG, and undo it all if a
+    // bel location is not valid.
+    bool chain_commit(const std::vector<std::pair<CellInfo *, BelId>> &targets,
+                      std::priority_queue<std::pair<int, IdString>> &remaining)
+    {
+        std::vector<std::pair<BelId, CellInfo *>> swaps;
+        for (auto &t : targets) {
+            if (t.first->bel != BelId())
+                ctx->unbindBel(t.first->bel);
+            CellInfo *bound = ctx->getBoundBelCell(t.second);
+            if (bound != nullptr)
+                ctx->unbindBel(t.second);
+            ctx->bindBel(t.second, t.first, STRENGTH_STRONG);
+            swaps.emplace_back(t.second, bound);
+        }
+        for (auto &sw : swaps)
+            if (!ctx->isBelLocationValid(sw.first)) {
+                for (auto &u : swaps) {
+                    ctx->unbindBel(u.first);
+                    if (u.second != nullptr)
+                        ctx->bindBel(u.first, u.second, STRENGTH_WEAK);
+                }
+                return false;
+            }
+        for (auto &t : targets) {
+            Loc loc = ctx->getBelLocation(t.second);
+            cell_locs[t.first->name].x = loc.x;
+            cell_locs[t.first->name].y = loc.y;
+        }
+        for (auto &sw : swaps)
+            if (sw.second != nullptr)
+                remaining.emplace(chain_size[sw.second->name], sw.second->name);
+        return true;
+    }
+
+    // Every root bel of ci's type (fast_bels), with the root's absolute z if it has one, by column then row.
+    std::vector<BelId> chain_root_bels(CellInfo *ci)
+    {
+        std::vector<BelId> out;
+        auto &fb = fast_bels.at(std::get<0>(bel_types.at(ci->type)));
+        for (auto &col : fb)
+            for (auto &cell : col)
+                for (auto bel : cell) {
+                    if (ci->constr_abs_z && ctx->getBelLocation(bel).z != ci->constr_z)
+                        continue;
+                    out.push_back(bel);
+                }
+        return out;
+    }
+
+    // 1. The free fit nearest ci's solver location over the whole grid.
+    bool chain_place_scan(CellInfo *ci, std::priority_queue<std::pair<int, IdString>> &remaining)
+    {
+        std::vector<std::pair<int, BelId>> fits;
+        std::vector<std::pair<CellInfo *, BelId>> targets;
+        auto &want = cell_locs.at(ci->name);
+        for (auto bel : chain_root_bels(ci)) {
+            Loc loc = ctx->getBelLocation(bel);
+            if (chain_fit(ci, loc, targets))
+                fits.emplace_back(std::abs(loc.x - want.x) + std::abs(loc.y - want.y), bel);
+        }
+        std::stable_sort(fits.begin(), fits.end(),
+                         [](const std::pair<int, BelId> &a, const std::pair<int, BelId> &b) { return a.first < b.first; });
+        for (auto &f : fits)
+            if (chain_fit(ci, ctx->getBelLocation(f.second), targets) && chain_commit(targets, remaining))
+                return true;
+        return false;
+    }
+
+    // 2. No free fit anywhere: lift every movable chain whose root has ci's type and pack them again column by
+    // column.  Chains go in order of solver row; each takes, over the columns, the nearest fit at or above that
+    // column's fill pointer, which then moves past it, so no column leaves a hole a later chain needed.
+    bool chain_place_compact(CellInfo *ci, std::priority_queue<std::pair<int, IdString>> &remaining)
+    {
+        std::vector<CellInfo *> roots;
+        for (auto c : solve_cells)
+            if (c->type == ci->type && c->constr_parent == nullptr && !c->constr_children.empty() &&
+                c->belStrength <= STRENGTH_STRONG)
+                roots.push_back(c);
+        for (auto r : roots) {
+            std::queue<CellInfo *> q;
+            q.push(r);
+            while (!q.empty()) {
+                CellInfo *m = q.front();
+                q.pop();
+                if (m->bel != BelId())
+                    ctx->unbindBel(m->bel);
+                for (auto ch : m->constr_children)
+                    q.push(ch);
+            }
+        }
+        std::stable_sort(roots.begin(), roots.end(), [&](CellInfo *a, CellInfo *b) {
+            auto &la = cell_locs.at(a->name), &lb = cell_locs.at(b->name);
+            return la.y != lb.y ? la.y < lb.y : a->name.str(ctx) < b->name.str(ctx);
+        });
+        std::map<int, std::vector<BelId>> cols;
+        for (auto bel : chain_root_bels(ci))
+            cols[ctx->getBelLocation(bel).x].push_back(bel);
+        for (auto &c : cols)
+            std::stable_sort(c.second.begin(), c.second.end(), [&](BelId a, BelId b) {
+                Loc la = ctx->getBelLocation(a), lb = ctx->getBelLocation(b);
+                return la.y != lb.y ? la.y < lb.y : la.z < lb.z;
+            });
+        std::map<int, size_t> fill;
+        std::vector<std::pair<CellInfo *, BelId>> targets;
+        int moved = 0;
+        for (auto r : roots) {
+            auto &want = cell_locs.at(r->name);
+            int best_cost = std::numeric_limits<int>::max(), best_x = 0;
+            size_t best_i = 0;
+            for (auto &c : cols)
+                for (size_t i = fill[c.first]; i < c.second.size(); i++) {
+                    Loc loc = ctx->getBelLocation(c.second[i]);
+                    if (!chain_fit(r, loc, targets))
+                        continue;
+                    int cost = std::abs(loc.x - want.x) + std::abs(loc.y - want.y);
+                    if (cost < best_cost) {
+                        best_cost = cost;
+                        best_x = c.first;
+                        best_i = i;
+                    }
+                    break;
+                }
+            if (best_cost == std::numeric_limits<int>::max() || !chain_fit(r, ctx->getBelLocation(cols[best_x][best_i]), targets) ||
+                !chain_commit(targets, remaining))
+                return false;
+            fill[best_x] = best_i + 1;
+            moved++;
+        }
+        log_info("    legaliser: no free fit for chain '%s' anywhere; packed all %d chains of type %s column by column\n",
+                 ctx->nameOf(ci), moved, ci->type.c_str(ctx));
+        return ci->bel != BelId();
+    }
+
     // Strict placement legalisation, performed after the initial HeAP spreading
     void legalise_placement_strict(bool require_validity = false)
     {
@@ -1001,9 +1180,17 @@ class HeAPPlacer
                 // unpinned BUFG/BUFH unplaceable (regression from
                 // 369038ed).  Budget the radius growth plus a full-grid
                 // search pass on top of the cell-count term.
-                if (attempts > std::max(10000, 3 * int(ctx->cells.size())) + 10 * max_x * max_y)
+                if (attempts > std::max(10000, 3 * int(ctx->cells.size())) + 10 * max_x * max_y) {
+                    // A chain the random search could not fit: the nearest free fit on the whole grid, else every
+                    // chain of its type packed again (chain_place_scan / chain_place_compact above).
+                    if (!ci->constr_children.empty() &&
+                        (chain_place_scan(ci, remaining) || chain_place_compact(ci, remaining))) {
+                        placed = true;
+                        break;
+                    }
                     log_error("Unable to find legal placement for cell '%s', check constraints and utilisation.\n",
                               ctx->nameOf(ci));
+                }
 
                 int rx = radius, ry = radius;
 
