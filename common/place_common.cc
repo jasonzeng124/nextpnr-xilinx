@@ -18,6 +18,8 @@
  */
 
 #include "place_common.h"
+#include <fstream>
+#include <unordered_map>
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
@@ -26,8 +28,35 @@
 
 NEXTPNR_NAMESPACE_BEGIN
 
+// SCRATCH (npnr-cw, a what-if, never adopted): NEXTPNR_NET_WEIGHTS=<file of "net weight" lines> weights the named
+// nets as PLACE_WEIGHT would, to test cycle-aware placement weights on a route's critical-cycle nets.
+static const std::unordered_map<std::string, int> &cw_weights()
+{
+    static std::unordered_map<std::string, int> m;
+    static bool done = false;
+    if (!done) {
+        done = true;
+        const char *f = getenv("NEXTPNR_NET_WEIGHTS");
+        if (f && *f) {
+            std::ifstream in(f);
+            std::string n;
+            int w;
+            while (in >> n >> w)
+                m[n] = w;
+            log_info("cw: %d net weight(s) from %s\n", int(m.size()), f);
+        }
+    }
+    return m;
+}
+
 int get_net_place_weight(const Context *ctx, const NetInfo *net)
 {
+    auto &cw = cw_weights();
+    if (!cw.empty()) {
+        auto it = cw.find(net->name.str(ctx));
+        if (it != cw.end())
+            return std::max(1, std::min(1000, it->second));
+    }
     auto w = net->attrs.find(ctx->id("PLACE_WEIGHT"));
     if (w == net->attrs.end())
         return 1;
